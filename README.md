@@ -19,10 +19,10 @@ Messages are encrypted and decrypted on the client with the browser's built-in W
 
 ## How encryption works
 
-- **Key agreement and ratchet**: Implements Signal-style X3DH and Double Ratchet in `frontend/src/crypto/` using ECDH P-256 for key agreement, ECDSA P-256 (SHA-256) for payload and acknowledgment signatures, and AES-256-GCM for message encryption.
-- **Per-device identity and prekeys**: Each device keeps its identity keys and ratchet sessions in IndexedDB (`e2ee-chat-secure-store`), publishes signed prekeys (rotated every 4 hours by default, keeping up to 12 historical entries for in-flight messages) and a pool of one-time prekeys (target 96).
-- **Zero-knowledge relay**: The Go server (`backend/internal/server/`) stores rooms, memberships, public key bundles, and ciphertext payloads. It never holds private keys or decrypts message bodies.
-- **WebSocket hub and protections**: Room fan-out uses a `sync.RWMutex`-guarded hub with JWT access/refresh tokens, per-IP and per-user rate limits (login, WebSocket, and ciphertext sends), and graceful shutdown.
+- **Key agreement and ratchet**: Implements Signal-style X3DH and Double Ratchet in `frontend/src/crypto/` using ECDH P-256 for key agreement, ECDSA P-256 (SHA-256) for payload and acknowledgment signatures, AES-256-GCM for per-message content encryption, and 60-digit safety numbers for out-of-band verification.
+- **Per-device identity and multi-device trust**: Each device keeps its non-extractable identity keys and ratchet sessions in IndexedDB (`e2ee-chat-secure-store`), publishes signed prekeys (rotated every 4 hours by default, keeping up to 12 historical entries for in-flight messages) and a pool of one-time prekeys (target 96). New devices require approval from an existing trusted device, and missing envelopes can be recovered via envelope refill and resync.
+- **Zero-knowledge relay**: The Go server (`backend/internal/server/`) stores rooms, memberships, public key bundles, and per-device ciphertext envelopes (`message_device_envelopes`). It never holds private keys or decrypts message bodies.
+- **WebSocket hub and protections**: Room and summary fan-out use a `sync.RWMutex`-guarded hub with JWT access tokens, rotating refresh tokens with reuse detection, immediate WebSocket eviction on device revocation/logout/password change, rate limits across login, WebSocket, sends, edits, and prekey fetches, and graceful shutdown.
 
 ## Stack
 
@@ -100,11 +100,12 @@ message/
 └── docker-compose.yml
 ```
 
-Backend tests:
+Backend checks:
 
 ```bash
 cd backend
-go test ./...
+go vet ./...
+go test -race -count=1 ./...
 ```
 
 Frontend scripts:
@@ -113,6 +114,7 @@ Frontend scripts:
 cd frontend
 npm run dev
 npm run build
+npm run typecheck:tests
 npm run test
 npm run lint
 ```

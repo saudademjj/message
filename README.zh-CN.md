@@ -19,10 +19,10 @@
 
 ## 加密怎么做的
 
-- **密钥协商与双棘轮**：`frontend/src/crypto/` 实现了类 Signal 的 X3DH 协商和 Double Ratchet 会话，使用 ECDH P-256 协商密钥、ECDSA P-256（SHA-256）做消息与回执签名、AES-256-GCM 加密正文。
-- **单设备密钥与预密钥**：每台设备把自己的身份密钥和棘轮会话存在本地 IndexedDB（`e2ee-chat-secure-store`），定时轮换签名预密钥（默认 4 小时，最多保留 12 组历史记录以解开在途消息），并维护一次性预密钥池（目标 96 个）。
-- **零知识中继**：Go 后端（`backend/internal/server/`）只保存房间关系、公钥包和密文，不保存私钥，也不参与解密。
-- **连接与限流**：房间广播基于 `sync.RWMutex` 保护的 Hub 实现，带 JWT 访问/刷新令牌、按 IP 和用户的登录/WebSocket/发消息限流，以及优雅停机。
+- **密钥协商与双棘轮**：`frontend/src/crypto/` 实现了类 Signal 的 X3DH 协商和 Double Ratchet 会话，使用 ECDH P-256 协商密钥、ECDSA P-256（SHA-256）做消息与回执签名、AES-256-GCM 加密正文，并在本地计算 60 位安全码用于人工核验。
+- **单设备密钥与多设备信任**：每台设备把不可导出的身份密钥和棘轮会话存在本地 IndexedDB（`e2ee-chat-secure-store`），定时轮换签名预密钥（默认 4 小时，最多保留 12 组历史记录以解开在途消息），并维护一次性预密钥池（目标 96 个）。新设备接入需经已有可信设备审批，同时支持历史信封补发与解密重同步恢复。
+- **零知识中继**：Go 后端（`backend/internal/server/`）只保存房间关系、公钥包和按设备分发的密文信封（`message_device_envelopes`），不保存私钥，也不参与解密。
+- **连接与会话安全**：房间与摘要广播基于 `sync.RWMutex` 保护的 Hub 实现，支持刷新令牌轮换与复用检测，吊销设备、退出或改密会即时踢出对应 WebSocket 会话；限流覆盖登录、建连、发送、编辑和预密钥拉取，并带优雅停机。
 
 ## 技术栈
 
@@ -100,11 +100,12 @@ message/
 └── docker-compose.yml
 ```
 
-后端测试：
+后端检查：
 
 ```bash
 cd backend
-go test ./...
+go vet ./...
+go test -race -count=1 ./...
 ```
 
 前端脚本：
@@ -113,6 +114,7 @@ go test ./...
 cd frontend
 npm run dev
 npm run build
+npm run typecheck:tests
 npm run test
 npm run lint
 ```
