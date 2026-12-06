@@ -59,6 +59,7 @@ export function CryptoProvider({ api, children }: CryptoProviderProps) {
   const { auth } = useAuth();
   const authUserID = auth?.user.id ?? null;
   const authDeviceID = auth?.device.deviceId ?? null;
+  const authDevicePending = auth?.device.trustStatus === 'pending';
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [handshakeTick, setHandshakeTick] = useState(0);
   const [cryptoError, setCryptoError] = useState('');
@@ -74,12 +75,20 @@ export function CryptoProvider({ api, children }: CryptoProviderProps) {
     const MAX_RETRIES = 2;
 
     const initWithTimeout = (): Promise<Identity> => {
+      let timeoutID: ReturnType<typeof setTimeout> | null = null;
       return Promise.race([
         loadOrCreateIdentityForDevice(authUserID, authDeviceID),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('密钥初始化超时 (10s)，请刷新页面重试')), INIT_TIMEOUT_MS),
-        ),
-      ]);
+        new Promise<never>((_, reject) => {
+          timeoutID = setTimeout(
+            () => reject(new Error('密钥初始化超时 (10s)，请刷新页面重试')),
+            INIT_TIMEOUT_MS,
+          );
+        }),
+      ]).finally(() => {
+        if (timeoutID !== null) {
+          clearTimeout(timeoutID);
+        }
+      });
     };
 
     const attemptInit = async (attempt: number): Promise<void> => {
@@ -114,7 +123,13 @@ export function CryptoProvider({ api, children }: CryptoProviderProps) {
   }, [authDeviceID, authUserID]);
 
   useEffect(() => {
-    if (!authUserID || !authDeviceID || !identity || !isIdentityBoundToSession(identity, authUserID, authDeviceID)) {
+    if (
+      !authUserID
+      || !authDeviceID
+      || authDevicePending
+      || !identity
+      || !isIdentityBoundToSession(identity, authUserID, authDeviceID)
+    ) {
       return;
     }
     if (identity.oneTimePreKeys.length >= 8) {
@@ -149,7 +164,7 @@ export function CryptoProvider({ api, children }: CryptoProviderProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, authDeviceID, authUserID, identity]);
+  }, [api, authDeviceID, authDevicePending, authUserID, identity]);
 
   useEffect(() => {
     if (!authUserID || !authDeviceID) {

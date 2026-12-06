@@ -67,6 +67,43 @@ func TestClientKeyFromRequest(t *testing.T) {
 			t.Fatalf("unexpected key: %q", got)
 		}
 	})
+
+	t.Run("ignores spoofed CF-Connecting-IP and non-IP garbage", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		request.RemoteAddr = "10.0.0.2:1234"
+		request.Header.Set("CF-Connecting-IP", "1.2.3.4")
+		request.Header.Set("X-Forwarded-For", "not-an-ip, 198.51.100.77")
+		if got := clientKeyFromRequest(request, true); got != "198.51.100.77" {
+			t.Fatalf("expected X-Forwarded-For IP, got %q", got)
+		}
+
+		badReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		badReq.RemoteAddr = "198.51.100.10:44321"
+		badReq.Header.Set("X-Forwarded-For", "spoofed-garbage")
+		if got := clientKeyFromRequest(badReq, true); got != "198.51.100.10" {
+			t.Fatalf("expected fallback to remote addr, got %q", got)
+		}
+	})
+}
+
+func TestKeyedRateLimiterCapsMaxEntries(t *testing.T) {
+	now := time.Unix(0, 0)
+	limiter := newKeyedRateLimiter(10, 10, time.Hour)
+	limiter.maxEntries = 3
+	limiter.now = func() time.Time { return now }
+
+	for i, key := range []string{"k1", "k2", "k3", "k4", "k5"} {
+		now = now.Add(time.Duration(i+1) * time.Second)
+		limiter.Allow(key)
+	}
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	if len(limiter.entries) > 3 {
+		t.Fatalf("expected entries capped at 3, got %d", len(limiter.entries))
+	}
+	if _, exists := limiter.entries["k5"]; !exists {
+		t.Fatalf("expected newest entry k5 to remain")
+	}
 }
 
 func TestRespondRateLimited(t *testing.T) {

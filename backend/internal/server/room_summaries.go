@@ -181,6 +181,9 @@ WHERE rm.room_id = $1
 		return
 	}
 	for _, target := range targets {
+		if !a.hub.HasSummaryClient(target.userID, target.deviceID) {
+			continue
+		}
 		a.publishRoomSummaryUpdate(target.userID, target.deviceID, roomID)
 	}
 }

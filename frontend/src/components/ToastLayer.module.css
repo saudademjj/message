@@ -10,15 +10,30 @@
 .toast {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   width: min(340px, calc(100vw - 40px));
   padding: 12px 14px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  border: none;
   background: var(--bg-surface);
   box-shadow: var(--shadow-lg);
-  backdrop-filter: blur(var(--bg-blur));
-  -webkit-backdrop-filter: blur(var(--bg-blur));
+}
+
+/* Kind is conveyed by a leading colored dot — no edges / no bars. */
+.dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+}
+
+.error .dot {
+  background: var(--danger);
+}
+
+.info .dot {
+  background: var(--accent-primary);
 }
 
 .toast p {
@@ -26,16 +41,6 @@
   flex: 1;
   color: var(--text-primary);
   font-size: 0.9rem;
-}
-
-.error {
-  border-color: rgba(239, 68, 68, 0.45);
-  background: rgba(254, 242, 242, 0.94);
-}
-
-.info {
-  border-color: rgba(15, 109, 255, 0.35);
-  background: rgba(239, 246, 255, 0.94);
 }
 
 .close {
@@ -54,48 +59,8 @@
 }
 
 .close:hover {
-  background: rgba(0, 0, 0, 0.06);
+  background: var(--bg-elevated);
   color: var(--text-primary);
-}
-
-:root[data-theme='dark'] .error,
-:root[data-theme='dark'] .info {
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
-:root[data-theme='dark'] .error {
-  border-color: rgba(239, 68, 68, 0.4);
-  background: rgba(127, 29, 29, 0.85);
-}
-
-:root[data-theme='dark'] .info {
-  border-color: rgba(96, 165, 250, 0.35);
-  background: rgba(30, 58, 138, 0.85);
-}
-
-:root[data-theme='dark'] .close:hover {
-  background: rgba(255, 255, 255, 0.1);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .error {
-    border-color: rgba(239, 68, 68, 0.4);
-    background: rgba(127, 29, 29, 0.85);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-  }
-
-  :root:not([data-theme='light']) .info {
-    border-color: rgba(96, 165, 250, 0.35);
-    background: rgba(30, 58, 138, 0.85);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-  }
-
-  :root:not([data-theme='light']) .close:hover {
-    background: rgba(255, 255, 255, 0.1);
-  }
 }
 
 @media (max-width: 640px) {

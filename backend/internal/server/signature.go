@@ -139,6 +139,12 @@ func canonicalSignaturePayload(payload CipherPayload) ([]byte, error) {
 		"senderDeviceId":            payload.SenderDeviceID,
 		"encryptionScheme":          payload.EncryptionScheme,
 	}
+	if payload.RoomID > 0 {
+		doc["roomId"] = payload.RoomID
+	}
+	if payload.SenderUserID > 0 {
+		doc["senderUserId"] = payload.SenderUserID
+	}
 	if payload.Version >= 4 {
 		doc["wrappedKeys"] = []map[string]any{}
 	}
@@ -223,6 +229,24 @@ func parseECDSAP256Signature(signature []byte) (*big.Int, *big.Int, error) {
 		return nil, nil, errors.New("invalid ECDSA P-256 signature format")
 	}
 	return der.R, der.S, nil
+}
+
+func validateECP256PublicJWK(raw json.RawMessage) error {
+	var jwk struct {
+		Kty string `json:"kty"`
+		Crv string `json:"crv"`
+		X   string `json:"x"`
+		Y   string `json:"y"`
+		D   string `json:"d"`
+	}
+	if err := json.Unmarshal(raw, &jwk); err != nil {
+		return err
+	}
+	if strings.TrimSpace(jwk.D) != "" {
+		return errors.New("private key material must not be present in public jwk")
+	}
+	_, err := ecdsaPublicKeyFromJWK(raw)
+	return err
 }
 
 func ecdsaPublicKeyFromJWK(raw json.RawMessage) (*ecdsa.PublicKey, error) {

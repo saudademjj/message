@@ -3,6 +3,9 @@ import type { Dispatch, FormEvent, MutableRefObject, SetStateAction } from 'reac
 import type { NavigateFunction } from 'react-router-dom';
 import type { UIMessage, ThemeMode } from '../../app/appTypes';
 import type { QuoteReplyPayload } from '../../components/ChatTimeline';
+import { clearMarkdownCache } from '../../markdown';
+import { clearOutgoingPlaintextMemoryCache } from '../../outgoingPlaintextCache';
+import { clearSecureMessageKeyCache } from '../../secureMessageStore';
 
 type UseChatRouteActionsArgs = {
   selectedRoomID: number | null;
@@ -84,6 +87,9 @@ export function useChatRouteActions({
   const handleLogout = useCallback(() => {
     disconnect('logout');
     logout();
+    clearMarkdownCache();
+    clearSecureMessageKeyCache();
+    clearOutgoingPlaintextMemoryCache();
     resetSessionScopedState();
     clearQueue();
     setNewManagedUsername('');

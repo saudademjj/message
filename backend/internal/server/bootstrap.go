@@ -52,18 +52,20 @@ func Run() {
 	}
 
 	app := &App{
-		db:                db,
-		hub:               NewHub(),
-		jwtSecret:         []byte(cfg.JWTSecret),
-		accessTokenTTL:    cfg.AccessTokenTTL,
-		refreshTokenTTL:   cfg.RefreshTokenTTL,
-		corsOrigin:        cfg.CORSOrigin,
-		adminUsername:     cfg.AdminUsername,
-		trustProxyHeaders: cfg.TrustProxyHeaders,
-		loginIPLimiter:    newKeyedRateLimiter(perMinuteLimit(cfg.LoginIPRatePerMinute), cfg.LoginIPRateBurst, defaultRateLimitEntryTTL),
-		loginUserLimiter:  newKeyedRateLimiter(perMinuteLimit(cfg.LoginUserRatePerMinute), cfg.LoginUserRateBurst, defaultRateLimitEntryTTL),
-		wsConnectLimiter:  newKeyedRateLimiter(perMinuteLimit(cfg.WSConnectRatePerMinute), cfg.WSConnectRateBurst, defaultRateLimitEntryTTL),
-		ciphertextLimiter: newKeyedRateLimiter(perMinuteLimit(cfg.CipherRatePerMinute), cfg.CipherRateBurst, defaultRateLimitEntryTTL),
+		db:                 db,
+		hub:                NewHub(),
+		jwtSecret:          []byte(cfg.JWTSecret),
+		accessTokenTTL:     cfg.AccessTokenTTL,
+		refreshTokenTTL:    cfg.RefreshTokenTTL,
+		corsOrigin:         cfg.CORSOrigin,
+		adminUsername:      cfg.AdminUsername,
+		trustProxyHeaders:  cfg.TrustProxyHeaders,
+		loginIPLimiter:     newKeyedRateLimiter(perMinuteLimit(cfg.LoginIPRatePerMinute), cfg.LoginIPRateBurst, defaultRateLimitEntryTTL),
+		loginUserLimiter:   newKeyedRateLimiter(perMinuteLimit(cfg.LoginUserRatePerMinute), cfg.LoginUserRateBurst, defaultRateLimitEntryTTL),
+		wsConnectLimiter:   newKeyedRateLimiter(perMinuteLimit(cfg.WSConnectRatePerMinute), cfg.WSConnectRateBurst, defaultRateLimitEntryTTL),
+		ciphertextLimiter:  newKeyedRateLimiter(perMinuteLimit(cfg.CipherRatePerMinute), cfg.CipherRateBurst, defaultRateLimitEntryTTL),
+		bundleFetchLimiter: newKeyedRateLimiter(perMinuteLimit(60), 20, defaultRateLimitEntryTTL),
+		deviceTouchAt:      make(map[string]time.Time),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -105,6 +107,7 @@ func Run() {
 		Addr:              cfg.Addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	serverErr := make(chan error, 1)
@@ -138,9 +141,37 @@ func Run() {
 		if err := gracefulShutdown(server, app.hub, cfg.GracefulShutdownTimeout); err != nil {
 			logger.Error("graceful_shutdown_failed", "error", err)
 		}
+		app.waitBackgroundTasks(5 * time.Second)
 		if err := <-serverErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("listen_error_after_shutdown", "error", err)
 		}
+	}
+}
+
+func (a *App) spawnBackground(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.bgWg.Add(1)
+	go func() {
+		defer a.bgWg.Done()
+		fn()
+	}()
+}
+
+func (a *App) waitBackgroundTasks(timeout time.Duration) {
+	if a == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		a.bgWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		logger.Warn("background_tasks_shutdown_timeout", "timeout_ms", timeout.Milliseconds())
 	}
 }
 

@@ -8,11 +8,13 @@ import {
   summarizeDraft,
 } from '../../app/helpers';
 import type { UIMessage } from '../../app/appTypes';
+import { ActionDialogModal } from '../../components/ActionDialogModal';
 import { AdminPanelModal } from '../../components/AdminPanelModal';
 import { DevicePanelModal } from '../../components/DevicePanelModal';
 import { ProfileModal } from '../../components/ProfileModal';
 import { RoomModal } from '../../components/RoomModal';
 import { ToastLayer } from '../../components/ToastLayer';
+import type { UseActionDialogResult } from '../../hooks/useActionDialog';
 import { renderMarkdownSafe } from '../../markdown';
 import { ChatPage } from '../ChatPage';
 import type { useAdminPanelController } from './useAdminPanelController';
@@ -47,6 +49,7 @@ type ChatRouteLayoutProps = {
   adminController: ReturnType<typeof useAdminPanelController>;
   composerController: ReturnType<typeof useComposerController>;
   profileController: ReturnType<typeof useProfileController>;
+  actionDialog: UseActionDialogResult;
   viewModel: ReturnType<typeof useChatRouteViewModel>;
   ui: Pick<
     ChatRouteState,
@@ -97,6 +100,7 @@ export function ChatRouteLayout({
   adminController,
   composerController,
   profileController,
+  actionDialog,
   viewModel,
   ui,
   actions,
@@ -230,19 +234,23 @@ export function ChatRouteLayout({
         }}
         onRevoke={(deviceID) => {
           const target = devicesController.devices.find((device) => device.deviceId === deviceID);
-          const confirmed = window.confirm(
-            target?.current
-              ? '撤销当前设备后将立即退出登录，确认继续？'
-              : `确认撤销设备 ${target?.deviceName ?? deviceID}？`,
-          );
-          if (!confirmed) {
-            return;
-          }
-          void devicesController.revokeDevice(deviceID).then((forcedLogout) => {
+          void (async () => {
+            const confirmed = await actionDialog.requestConfirm({
+              title: '撤销设备',
+              message: target?.current
+                ? '撤销当前设备后将立即退出登录，确认继续？'
+                : `确认撤销设备 ${target?.deviceName ?? deviceID}？`,
+              confirmLabel: '确认撤销',
+              danger: true,
+            });
+            if (!confirmed) {
+              return;
+            }
+            const forcedLogout = await devicesController.revokeDevice(deviceID);
             if (forcedLogout) {
               actions.handleLogout();
             }
-          });
+          })();
         }}
       />
       <ProfileModal
@@ -285,6 +293,12 @@ export function ChatRouteLayout({
           onResetPage={adminController.handleResetPage}
         />
       ) : null}
+      <ActionDialogModal
+        dialog={actionDialog.dialog}
+        modalRef={actionDialog.dialogModalRef}
+        onCancel={actionDialog.cancelDialog}
+        onConfirm={actionDialog.confirmDialog}
+      />
       <ToastLayer
         toasts={ui.toasts}
         onPause={ui.pauseToastDismissal}

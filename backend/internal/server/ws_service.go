@@ -155,6 +155,9 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, status, map[string]any{"error": message})
 		return
 	}
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
 
 	roomID, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("room_id")), 10, 64)
 	if err != nil || roomID <= 0 {
@@ -190,16 +193,18 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &Client{
-		app:        a,
-		conn:       conn,
-		send:       make(chan []byte, 256),
-		userID:     auth.UserID,
-		username:   auth.Username,
-		deviceID:   auth.DeviceID,
-		deviceName: auth.DeviceName,
-		roomID:     roomID,
-		sessionVer: auth.DeviceSessionVersion,
-		tokenExp:   auth.TokenExpiresAt,
+		app:         a,
+		conn:        conn,
+		send:        make(chan []byte, 256),
+		done:        make(chan struct{}),
+		userID:      auth.UserID,
+		username:    auth.Username,
+		deviceID:    auth.DeviceID,
+		deviceName:  auth.DeviceName,
+		trustStatus: auth.DeviceTrustStatus,
+		roomID:      roomID,
+		sessionVer:  auth.DeviceSessionVersion,
+		tokenExp:    auth.TokenExpiresAt,
 	}
 
 	peers := a.hub.AddClient(client)
@@ -208,15 +213,122 @@ func (a *App) handleWS(w http.ResponseWriter, r *http.Request) {
 		"roomId": roomID,
 		"peers":  peers,
 	}); err == nil {
-		client.send <- payload
+		select {
+		case client.send <- payload:
+		default:
+		}
 	}
 
 	go client.writePump()
 	client.readPump()
 }
 
+// buildVerifiedCipherPayload validates sender identity bindings, structure, and
+// cryptographic signature for incoming ciphertext, message_update(edit), and
+// decrypt_recovery_payload frames.
+func (c *Client) buildVerifiedCipherPayload(frameType string, incoming WSIncoming) (CipherPayload, bool) {
+	if incoming.Ciphertext == "" || incoming.MessageIV == "" || len(incoming.WrappedKeys) == 0 {
+		return CipherPayload{}, false
+	}
+	if incoming.Signature == "" {
+		return CipherPayload{}, false
+	}
+	senderDeviceID := normalizeDeviceID(incoming.SenderDeviceID)
+	if senderDeviceID == "" {
+		senderDeviceID = c.deviceID
+	}
+	if senderDeviceID != c.deviceID {
+		return CipherPayload{}, false
+	}
+	if incoming.RoomID > 0 && incoming.RoomID != c.roomID {
+		return CipherPayload{}, false
+	}
+	if incoming.SenderUserID > 0 && incoming.SenderUserID != c.userID {
+		return CipherPayload{}, false
+	}
+	if len(incoming.SenderSigningPubJWK) == 0 || !json.Valid(incoming.SenderSigningPubJWK) {
+		return CipherPayload{}, false
+	}
+	announcedSigning := c.getSigningPublicKey()
+	if len(announcedSigning) == 0 || !jsonEqualCanonical(announcedSigning, incoming.SenderSigningPubJWK) {
+		return CipherPayload{}, false
+	}
+
+	senderPub := incoming.SenderPublicJWK
+	if len(senderPub) == 0 {
+		senderPub = c.getPublicKey()
+	}
+	if len(senderPub) == 0 || !json.Valid(senderPub) {
+		return CipherPayload{}, false
+	}
+	announcedPub := c.getPublicKey()
+	if len(announcedPub) > 0 && !jsonEqualCanonical(announcedPub, senderPub) {
+		return CipherPayload{}, false
+	}
+
+	payload := CipherPayload{
+		Version:             incoming.Version,
+		Ciphertext:          incoming.Ciphertext,
+		MessageIV:           incoming.MessageIV,
+		WrappedKeys:         incoming.WrappedKeys,
+		SenderPublicJWK:     senderPub,
+		SenderSigningPubJWK: incoming.SenderSigningPubJWK,
+		Signature:           incoming.Signature,
+		ContentType:         incoming.ContentType,
+		SenderDeviceID:      senderDeviceID,
+		EncryptionScheme:    incoming.EncryptionScheme,
+		RoomID:              incoming.RoomID,
+		SenderUserID:        incoming.SenderUserID,
+	}
+	if err := validateV3CipherPayload(payload); err != nil {
+		c.rejectInvalidPayload(frameType, err)
+		return CipherPayload{}, false
+	}
+	if err := verifyCipherSignature(payload); err != nil {
+		logger.Warn(
+			"drop_invalid_cipher_signature",
+			"user_id",
+			c.userID,
+			"room_id",
+			c.roomID,
+			"frame_type",
+			frameType,
+			"error",
+			err,
+		)
+		return CipherPayload{}, false
+	}
+	return payload, true
+}
+
+func (c *Client) verifyAnnouncedKeysAgainstDB(publicKeyJWK, signingKeyJWK json.RawMessage) bool {
+	if c.app == nil || c.app.db == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var registeredPub json.RawMessage
+	var registeredSigning json.RawMessage
+	err := c.app.db.QueryRowContext(ctx, `
+SELECT identity_key_jwk, identity_signing_public_key_jwk
+FROM signal_device_identity_keys
+WHERE user_id = $1 AND device_id = $2
+`, c.userID, c.deviceID).Scan(&registeredPub, &registeredSigning)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Bundle upload may still be in-flight during initial room connection.
+		return true
+	}
+	if err != nil {
+		logger.Warn("verify_announced_keys_failed", "user_id", c.userID, "device_id", c.deviceID, "error", err)
+		return false
+	}
+	return jsonEqualCanonical(registeredPub, publicKeyJWK) && jsonEqualCanonical(registeredSigning, signingKeyJWK)
+}
+
 func (c *Client) readPump() {
 	defer func() {
+		close(c.done)
 		c.app.hub.RemoveClient(c)
 		if payload, err := json.Marshal(map[string]any{
 			"type":     "peer_left",
@@ -281,6 +393,16 @@ func (c *Client) readPump() {
 			if len(incoming.SigningPublicKeyJWK) == 0 || !json.Valid(incoming.SigningPublicKeyJWK) {
 				continue
 			}
+			if err := validateECP256PublicJWK(incoming.PublicKeyJWK); err != nil {
+				continue
+			}
+			if err := validateECP256PublicJWK(incoming.SigningPublicKeyJWK); err != nil {
+				continue
+			}
+			if !c.verifyAnnouncedKeysAgainstDB(incoming.PublicKeyJWK, incoming.SigningPublicKeyJWK) {
+				logger.Warn("drop_mismatched_key_announce", "user_id", c.userID, "device_id", c.deviceID, "room_id", c.roomID)
+				continue
+			}
 			c.setPublicKey(incoming.PublicKeyJWK)
 			c.setSigningPublicKey(incoming.SigningPublicKeyJWK)
 			if payload, err := json.Marshal(map[string]any{
@@ -301,65 +423,8 @@ func (c *Client) readPump() {
 				c.sendProtocolError(protocolErrorRateLimited, "发送过快，请稍后再试。")
 				continue
 			}
-			if incoming.Ciphertext == "" || incoming.MessageIV == "" || len(incoming.WrappedKeys) == 0 {
-				continue
-			}
-			if incoming.Signature == "" {
-				continue
-			}
-			senderDeviceID := normalizeDeviceID(incoming.SenderDeviceID)
-			if senderDeviceID == "" {
-				senderDeviceID = c.deviceID
-			}
-			if senderDeviceID != c.deviceID {
-				continue
-			}
-			if len(incoming.SenderSigningPubJWK) == 0 || !json.Valid(incoming.SenderSigningPubJWK) {
-				continue
-			}
-			announcedSigning := c.getSigningPublicKey()
-			if len(announcedSigning) == 0 || !jsonEqualCanonical(announcedSigning, incoming.SenderSigningPubJWK) {
-				continue
-			}
-
-			senderPub := incoming.SenderPublicJWK
-			if len(senderPub) == 0 {
-				senderPub = c.getPublicKey()
-			}
-			if len(senderPub) == 0 || !json.Valid(senderPub) {
-				continue
-			}
-			announcedPub := c.getPublicKey()
-			if len(announcedPub) > 0 && !jsonEqualCanonical(announcedPub, senderPub) {
-				continue
-			}
-
-			payload := CipherPayload{
-				Version:             incoming.Version,
-				Ciphertext:          incoming.Ciphertext,
-				MessageIV:           incoming.MessageIV,
-				WrappedKeys:         incoming.WrappedKeys,
-				SenderPublicJWK:     senderPub,
-				SenderSigningPubJWK: incoming.SenderSigningPubJWK,
-				Signature:           incoming.Signature,
-				ContentType:         incoming.ContentType,
-				SenderDeviceID:      senderDeviceID,
-				EncryptionScheme:    incoming.EncryptionScheme,
-			}
-			if err := validateV3CipherPayload(payload); err != nil {
-				c.rejectInvalidPayload("ciphertext", err)
-				continue
-			}
-			if err := verifyCipherSignature(payload); err != nil {
-				logger.Warn(
-					"drop_invalid_cipher_signature",
-					"user_id",
-					c.userID,
-					"room_id",
-					c.roomID,
-					"error",
-					err,
-				)
+			payload, ok := c.buildVerifiedCipherPayload("ciphertext", incoming)
+			if !ok {
 				continue
 			}
 
@@ -401,7 +466,7 @@ func (c *Client) readPump() {
 				})
 				return out, err == nil
 			})
-			go c.app.publishRoomSummaryUpdatesForRoom(c.roomID)
+			c.app.spawnBackground(func() { c.app.publishRoomSummaryUpdatesForRoom(c.roomID) })
 
 		case "typing_status":
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -470,7 +535,7 @@ SET last_envelope_message_id = GREATEST(chat_mailbox.device_inbox_cursors.last_e
 			}); err == nil {
 				c.app.hub.Broadcast(c.roomID, payload)
 			}
-			go c.app.publishRoomSummaryUpdate(c.userID, c.deviceID, c.roomID)
+			c.app.spawnBackground(func() { c.app.publishRoomSummaryUpdate(c.userID, c.deviceID, c.roomID) })
 
 		case "message_update":
 			if incoming.MessageID <= 0 {
@@ -514,64 +579,13 @@ SET last_envelope_message_id = GREATEST(chat_mailbox.device_inbox_cursors.last_e
 				continue
 			}
 
-			if incoming.Ciphertext == "" || incoming.MessageIV == "" || len(incoming.WrappedKeys) == 0 {
+			if c.app.ciphertextLimiter != nil && !c.app.ciphertextLimiter.Allow(fmt.Sprintf("%d:%s:%d", c.userID, c.deviceID, c.roomID)) {
 				cancel()
+				c.sendProtocolError(protocolErrorRateLimited, "发送过快，请稍后再试。")
 				continue
 			}
-			if incoming.Signature == "" {
-				cancel()
-				continue
-			}
-			if len(incoming.SenderSigningPubJWK) == 0 || !json.Valid(incoming.SenderSigningPubJWK) {
-				cancel()
-				continue
-			}
-			announcedSigning := c.getSigningPublicKey()
-			if len(announcedSigning) == 0 || !jsonEqualCanonical(announcedSigning, incoming.SenderSigningPubJWK) {
-				cancel()
-				continue
-			}
-
-			senderPub := incoming.SenderPublicJWK
-			if len(senderPub) == 0 {
-				senderPub = c.getPublicKey()
-			}
-			if len(senderPub) == 0 || !json.Valid(senderPub) {
-				cancel()
-				continue
-			}
-			announcedPub := c.getPublicKey()
-			if len(announcedPub) > 0 && !jsonEqualCanonical(announcedPub, senderPub) {
-				cancel()
-				continue
-			}
-			senderDeviceID := normalizeDeviceID(incoming.SenderDeviceID)
-			if senderDeviceID == "" {
-				senderDeviceID = c.deviceID
-			}
-			if senderDeviceID != c.deviceID {
-				cancel()
-				continue
-			}
-
-			payload := CipherPayload{
-				Version:             incoming.Version,
-				Ciphertext:          incoming.Ciphertext,
-				MessageIV:           incoming.MessageIV,
-				WrappedKeys:         incoming.WrappedKeys,
-				SenderPublicJWK:     senderPub,
-				SenderSigningPubJWK: incoming.SenderSigningPubJWK,
-				Signature:           incoming.Signature,
-				ContentType:         incoming.ContentType,
-				SenderDeviceID:      senderDeviceID,
-				EncryptionScheme:    incoming.EncryptionScheme,
-			}
-			if err := validateV3CipherPayload(payload); err != nil {
-				cancel()
-				c.rejectInvalidPayload("message_update", err)
-				continue
-			}
-			if err := verifyCipherSignature(payload); err != nil {
+			payload, ok := c.buildVerifiedCipherPayload("message_update", incoming)
+			if !ok {
 				cancel()
 				continue
 			}
@@ -749,66 +763,8 @@ SET last_envelope_message_id = GREATEST(chat_mailbox.device_inbox_cursors.last_e
 			if incoming.MessageID <= 0 || incoming.ToUserID <= 0 {
 				continue
 			}
-			if incoming.Ciphertext == "" || incoming.MessageIV == "" || len(incoming.WrappedKeys) == 0 {
-				continue
-			}
-			if incoming.Signature == "" {
-				continue
-			}
-			senderDeviceID := normalizeDeviceID(incoming.SenderDeviceID)
-			if senderDeviceID == "" {
-				senderDeviceID = c.deviceID
-			}
-			if senderDeviceID != c.deviceID {
-				continue
-			}
-			if len(incoming.SenderSigningPubJWK) == 0 || !json.Valid(incoming.SenderSigningPubJWK) {
-				continue
-			}
-			announcedSigning := c.getSigningPublicKey()
-			if len(announcedSigning) == 0 || !jsonEqualCanonical(announcedSigning, incoming.SenderSigningPubJWK) {
-				continue
-			}
-			senderPub := incoming.SenderPublicJWK
-			if len(senderPub) == 0 {
-				senderPub = c.getPublicKey()
-			}
-			if len(senderPub) == 0 || !json.Valid(senderPub) {
-				continue
-			}
-			announcedPub := c.getPublicKey()
-			if len(announcedPub) > 0 && !jsonEqualCanonical(announcedPub, senderPub) {
-				continue
-			}
-
-			payload := CipherPayload{
-				Version:             incoming.Version,
-				Ciphertext:          incoming.Ciphertext,
-				MessageIV:           incoming.MessageIV,
-				WrappedKeys:         incoming.WrappedKeys,
-				SenderPublicJWK:     senderPub,
-				SenderSigningPubJWK: incoming.SenderSigningPubJWK,
-				Signature:           incoming.Signature,
-				ContentType:         incoming.ContentType,
-				SenderDeviceID:      senderDeviceID,
-				EncryptionScheme:    incoming.EncryptionScheme,
-			}
-			if err := validateV3CipherPayload(payload); err != nil {
-				c.rejectInvalidPayload("decrypt_recovery_payload", err)
-				continue
-			}
-			if err := verifyCipherSignature(payload); err != nil {
-				logger.Warn(
-					"drop_invalid_decrypt_recovery_payload",
-					"user_id",
-					c.userID,
-					"room_id",
-					c.roomID,
-					"message_id",
-					incoming.MessageID,
-					"error",
-					err,
-				)
+			payload, ok := c.buildVerifiedCipherPayload("decrypt_recovery_payload", incoming)
+			if !ok {
 				continue
 			}
 
@@ -861,11 +817,16 @@ SET last_envelope_message_id = GREATEST(chat_mailbox.device_inbox_cursors.last_e
 func (c *Client) writePump() {
 	ticker := time.NewTicker(30 * time.Second)
 	authTicker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-	defer authTicker.Stop()
+	defer func() {
+		ticker.Stop()
+		authTicker.Stop()
+		_ = c.conn.Close()
+	}()
 
 	for {
 		select {
+		case <-c.done:
+			return
 		case payload, ok := <-c.send:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if !ok {
@@ -904,13 +865,20 @@ func (c *Client) writePump() {
 			}
 		case <-authTicker.C:
 			if !c.validateStillAuthorized() {
-				c.sendProtocolError(protocolErrorAuthExpired, "登录状态已失效，请重新登录。")
+				if frame, err := json.Marshal(ProtocolErrorFrame{
+					Type:    "protocol_error",
+					RoomID:  c.roomID,
+					Code:    protocolErrorAuthExpired,
+					Message: "登录状态已失效，请重新登录。",
+				}); err == nil {
+					_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+					_ = c.conn.WriteMessage(websocket.TextMessage, frame)
+				}
 				_ = c.conn.WriteControl(
 					websocket.CloseMessage,
 					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "device session expired"),
 					time.Now().Add(time.Second),
 				)
-				_ = c.conn.Close()
 				return
 			}
 		}
@@ -927,5 +895,5 @@ func (c *Client) validateStillAuthorized() bool {
 	if err != nil {
 		return false
 	}
-	return device.DeviceID == c.deviceID
+	return device.DeviceID == c.deviceID && device.TrustStatus == "approved"
 }

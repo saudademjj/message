@@ -5,6 +5,7 @@ import { INVITE_QUERY_KEY, clearInviteTokenFromLocation, extractInviteTokenFromI
 import { useChatStore } from '../stores/chatStore';
 import type { Room, User } from '../types';
 import type { AuthSession } from '../contexts/AuthContext';
+import type { ActionDialogRequester } from './useActionDialog';
 
 type UseRoomsArgs = {
   api: ApiClient;
@@ -19,6 +20,8 @@ type UseRoomsArgs = {
   setInfo: Dispatch<SetStateAction<string>>;
   closeSidebar: () => void;
   onAuthReset?: () => void;
+  requestConfirm: ActionDialogRequester['requestConfirm'];
+  requestPrompt: ActionDialogRequester['requestPrompt'];
 };
 
 type UseRoomsResult = {
@@ -65,6 +68,8 @@ export function useRooms({
   setInfo,
   closeSidebar,
   onAuthReset,
+  requestConfirm,
+  requestPrompt,
 }: UseRoomsArgs): UseRoomsResult {
   const rooms = useChatStore((state) => state.rooms);
   const setRooms = useChatStore((state) => state.setRooms);
@@ -81,6 +86,16 @@ export function useRooms({
   const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(parseInviteTokenFromLocation);
   const [roomMembersRoomID, setRoomMembersRoomID] = useState<number | null>(null);
   const inviteJoiningRef = useRef(false);
+
+  // Read the route room id through a ref inside refreshRooms so the callback
+  // identity stays stable across navigations. Previously refreshRooms depended
+  // on roomIDFromRoute, so the post-login navigate() (which updates the URL)
+  // recreated refreshRooms, re-ran the rooms-init effect, and fired a second
+  // listRooms request — causing the message list to flash/refresh once on entry.
+  const roomIDFromRouteRef = useRef(roomIDFromRoute);
+  useEffect(() => {
+    roomIDFromRouteRef.current = roomIDFromRoute;
+  }, [roomIDFromRoute]);
 
   const activeRoomMembers = useMemo(
     () => roomMembersRoomID === selectedRoomID ? roomMembers : [],
@@ -131,8 +146,9 @@ export function useRooms({
       const roomResult = await api.listRooms({ signal });
       setRooms(roomResult.rooms);
       setSelectedRoomID((previous) => {
-        if (roomIDFromRoute && roomResult.rooms.some((room) => room.id === roomIDFromRoute)) {
-          return roomIDFromRoute;
+        const routeRoomID = roomIDFromRouteRef.current;
+        if (routeRoomID && roomResult.rooms.some((room) => room.id === routeRoomID)) {
+          return routeRoomID;
         }
         if (previous && roomResult.rooms.some((room) => room.id === previous)) {
           return previous;
@@ -140,7 +156,7 @@ export function useRooms({
         return roomResult.rooms[0]?.id ?? null;
       });
     },
-    [api, roomIDFromRoute, setRooms, setSelectedRoomID],
+    [api, setRooms, setSelectedRoomID],
   );
 
   useEffect(() => {
@@ -247,7 +263,7 @@ export function useRooms({
   }, [api, auth, pendingInviteToken, refreshRooms, reportError, setBusy, setError, setInfo, setSelectedRoomID, inviteJoiningRef]);
 
   useEffect(() => {
-    if (!auth || !selectedRoomID) {
+    if (!auth || auth.device.trustStatus === 'pending' || !selectedRoomID) {
       setRoomMembers([]);
       setRoomMembersRoomID(null);
       return;
@@ -386,26 +402,45 @@ export function useRooms({
       hashParams.set(INVITE_QUERY_KEY, inviteToken);
       inviteURL.hash = hashParams.toString();
       const inviteText = inviteURL.toString();
+      let copied = false;
       if (typeof navigator.clipboard?.writeText === 'function') {
-        await navigator.clipboard.writeText(inviteText);
-      } else {
-        window.prompt('复制邀请链接', inviteText);
+        try {
+          await navigator.clipboard.writeText(inviteText);
+          copied = true;
+        } catch {
+          copied = false;
+        }
       }
       const expiresAtText = new Date(expiresAt).toLocaleString();
-      setInfo(`邀请链接已复制（有效期至 ${expiresAtText}）`);
+      if (copied) {
+        setInfo(`邀请链接已复制（有效期至 ${expiresAtText}）`);
+      } else {
+        await requestPrompt({
+          title: '复制邀请链接',
+          message: `当前环境无法直接写入剪贴板，请手动复制以下邀请链接（有效期至 ${expiresAtText}）：`,
+          defaultValue: inviteText,
+          readOnly: true,
+          confirmLabel: '关闭',
+        });
+      }
     } catch (reason: unknown) {
       reportError(reason, '生成邀请链接失败');
     } finally {
       setBusy(false);
     }
-  }, [api, auth, selectedRoomID, reportError, setBusy, setError, setInfo]);
+  }, [api, auth, selectedRoomID, reportError, requestPrompt, setBusy, setError, setInfo]);
 
   const handleDeleteRoom = useCallback(async () => {
     if (!auth || !selectedRoom) {
       return;
     }
 
-    const confirmed = window.confirm(`确认删除房间 #${selectedRoom.id} ${selectedRoom.name}？此操作不可恢复。`);
+    const confirmed = await requestConfirm({
+      title: '删除房间',
+      message: `确认删除房间 #${selectedRoom.id} ${selectedRoom.name}？此操作不可恢复。`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
     if (!confirmed) {
       return;
     }
@@ -424,7 +459,7 @@ export function useRooms({
     } finally {
       setBusy(false);
     }
-  }, [api, auth, chatPathForRoom, navigate, refreshRooms, reportError, routeMode, selectedRoom, selectedRoomID, setBusy, setError, setInfo]);
+  }, [api, auth, chatPathForRoom, navigate, refreshRooms, reportError, requestConfirm, routeMode, selectedRoom, selectedRoomID, setBusy, setError, setInfo]);
 
   return {
     rooms,

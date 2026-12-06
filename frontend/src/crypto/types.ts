@@ -61,6 +61,7 @@ export type RatchetSessionRecord = {
   peerIdentitySigningPublicKeyJwk: JsonWebKey;
   pendingPreKey: PendingPreKeyState | null;
   isSelfSession: boolean;
+  selfSeedVersion?: number;
   updatedAt: string;
 };
 

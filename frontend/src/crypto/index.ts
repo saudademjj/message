@@ -30,3 +30,5 @@ export {
   decryptPayloadWithContentKey,
   wrapContentKeyForRecipient,
 } from './encrypt';
+
+export { computeSafetyNumber } from './utils';

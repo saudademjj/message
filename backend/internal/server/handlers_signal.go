@@ -191,6 +191,18 @@ func (a *App) handleSignalPreKeyBundleUpsert(w http.ResponseWriter, r *http.Requ
 		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "too many one-time prekeys in one upload"})
 		return
 	}
+	if err := validateECP256PublicJWK(req.IdentityKeyJWK); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid identity key: " + err.Error()})
+		return
+	}
+	if err := validateECP256PublicJWK(req.IdentitySigningPubJWK); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid identity signing key: " + err.Error()})
+		return
+	}
+	if err := validateECP256PublicJWK(req.SignedPreKey.PublicKeyJWK); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid signed prekey: " + err.Error()})
+		return
+	}
 	if err := verifySignedPreKeySignature(req.IdentitySigningPubJWK, req.SignedPreKey.PublicKeyJWK, req.SignedPreKey.Signature); err != nil {
 		respondJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -198,6 +210,10 @@ func (a *App) handleSignalPreKeyBundleUpsert(w http.ResponseWriter, r *http.Requ
 	for _, entry := range req.OneTimePreKeys {
 		if entry.KeyID <= 0 || len(entry.PublicKeyJWK) == 0 || !json.Valid(entry.PublicKeyJWK) {
 			respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid one-time prekey"})
+			return
+		}
+		if err := validateECP256PublicJWK(entry.PublicKeyJWK); err != nil {
+			respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid one-time prekey: " + err.Error()})
 			return
 		}
 	}
@@ -281,24 +297,38 @@ SET key_id = EXCLUDED.key_id,
 	}
 
 	insertedOneTimePreKeys := 0
-	for _, entry := range req.OneTimePreKeys {
-		// The DELETE above already removed all UNCONSUMED keys for this device,
-		// so any remaining conflict here is with a key that was already CONSUMED
-		// by a peer's X3DH handshake. Use DO NOTHING (never reset consumed_at)
-		// to avoid resurrecting a consumed one-time prekey, which would allow
-		// the same OPK to be reused across two handshakes and weaken forward
-		// secrecy. Re-inserting an already-consumed key id is simply skipped.
-		result, err := tx.ExecContext(ctx, `
+	if len(req.OneTimePreKeys) > 0 {
+		// Batch-insert one-time prekeys in chunks to avoid N+1 SQL round-trips
+		// while preserving ON CONFLICT DO NOTHING (never resurrecting consumed OPKs).
+		const opkBatchSize = 128
+		for start := 0; start < len(req.OneTimePreKeys); start += opkBatchSize {
+			end := start + opkBatchSize
+			if end > len(req.OneTimePreKeys) {
+				end = len(req.OneTimePreKeys)
+			}
+			chunk := req.OneTimePreKeys[start:end]
+			placeholders := make([]string, 0, len(chunk))
+			args := make([]any, 0, 2+len(chunk)*2)
+			args = append(args, auth.UserID, auth.DeviceID)
+			for i, entry := range chunk {
+				keyParam := 3 + i*2
+				jwkParam := 4 + i*2
+				placeholders = append(placeholders, fmt.Sprintf("($1, $2, $%d, $%d::jsonb, NOW(), NULL)", keyParam, jwkParam))
+				args = append(args, entry.KeyID, entry.PublicKeyJWK)
+			}
+			query := fmt.Sprintf(`
 INSERT INTO signal_device_one_time_prekeys(user_id, device_id, key_id, public_key_jwk, created_at, consumed_at)
-VALUES ($1, $2, $3, $4::jsonb, NOW(), NULL)
+VALUES %s
 ON CONFLICT (user_id, device_id, key_id) DO NOTHING
-`, auth.UserID, auth.DeviceID, entry.KeyID, entry.PublicKeyJWK)
-		if err != nil {
-			respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to upsert one-time prekeys"})
-			return
-		}
-		if affected, affErr := result.RowsAffected(); affErr == nil && affected > 0 {
-			insertedOneTimePreKeys += 1
+`, strings.Join(placeholders, ", "))
+			result, err := tx.ExecContext(ctx, query, args...)
+			if err != nil {
+				respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to upsert one-time prekeys"})
+				return
+			}
+			if affected, affErr := result.RowsAffected(); affErr == nil && affected > 0 {
+				insertedOneTimePreKeys += int(affected)
+			}
 		}
 	}
 
@@ -307,7 +337,7 @@ ON CONFLICT (user_id, device_id, key_id) DO NOTHING
 		return
 	}
 
-	go a.publishUserBundleChanged(auth.UserID, auth.DeviceID, fingerprint)
+	a.spawnBackground(func() { a.publishUserBundleChanged(auth.UserID, auth.DeviceID, fingerprint) })
 
 	respondJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
@@ -381,6 +411,16 @@ func (a *App) handleSignalPreKeyBundleFetchInternal(
 	targetUserID int64,
 	consumeOneTimePreKey bool,
 ) {
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
+	if consumeOneTimePreKey && a.bundleFetchLimiter != nil {
+		key := fmt.Sprintf("%d:%s:%d", auth.UserID, auth.DeviceID, targetUserID)
+		if !a.bundleFetchLimiter.Allow(key) {
+			respondRateLimited(w, "too many prekey bundle requests")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 
@@ -547,6 +587,9 @@ WHERE user_id = $1 AND device_id = $2 AND consumed_at IS NULL
 }
 
 func (a *App) handleSignalSafetyNumber(w http.ResponseWriter, r *http.Request, auth AuthContext, targetUserID int64) {
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 
@@ -663,6 +706,10 @@ LIMIT 20
 		item.FirstSeenAt = firstSeenAt.UTC().Format(time.RFC3339Nano)
 		item.LastSeenAt = lastSeenAt.UTC().Format(time.RFC3339Nano)
 		history = append(history, item)
+	}
+	if err := rows.Err(); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to iterate identity history"})
+		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{

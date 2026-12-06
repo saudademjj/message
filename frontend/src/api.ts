@@ -1,3 +1,4 @@
+import { getPersistentDeviceID } from './app/deviceFingerprint';
 import type {
   ChatMessage,
   DeviceSnapshot,
@@ -106,6 +107,7 @@ type DeviceSessionInfo = {
   deviceName: string;
   sessionVersion: number;
   lastSeenAt: string;
+  trustStatus?: 'approved' | 'pending';
 };
 
 type DevicesResponse = {
@@ -354,7 +356,13 @@ export class ApiClient {
       '/api/login',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // Report a persistent, client-owned device fingerprint so the backend
+          // reuses the same device row across sessions even if the device
+          // cookie was lost (prevents duplicate "ghost" devices that break E2EE).
+          'X-Device-Id': getPersistentDeviceID(),
+        },
         body: JSON.stringify({ username, password }),
       },
       options,

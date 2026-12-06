@@ -7,6 +7,7 @@ export const WRAP_INFO = new TextEncoder().encode('e2ee-chat-wrap-v1');
 export const WRAP_SALT = new Uint8Array(32);
 
 export const DR_SESSION_VERSION = 1;
+export const SELF_SESSION_SEED_VERSION = 2;
 export const DR_RK_INFO = 'e2ee-chat-dr-rk-v1';
 export const DR_ROOT_INFO = 'e2ee-chat-dr-root-v1';
 export const DR_MAX_SKIP = 300;

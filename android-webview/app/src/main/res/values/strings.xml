@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">Secure Link Online</string>
+    <!-- Replace with your own HTTPS deployment origin before building -->
     <string name="chat_url">https://chat.example.com</string>
 </resources>

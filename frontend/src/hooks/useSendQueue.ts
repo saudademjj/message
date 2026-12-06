@@ -8,7 +8,7 @@ import { buildRecipientAddress } from '../crypto/utils';
 import type { SendQueueItem, UIMessage } from '../app/appTypes';
 import { formatError } from '../app/helpers';
 import { useChatStore } from '../stores/chatStore';
-import type { Peer, User } from '../types';
+import type { Peer, SignalPreKeyBundleList, User } from '../types';
 import { rememberOutgoingPlaintext } from '../outgoingPlaintextCache';
 import { estimatePendingWidth } from '../app/helpers';
 import { persistOutgoingContentKey } from '../secureMessageStore';
@@ -32,36 +32,7 @@ type UseSendQueueArgs = {
   peers: Record<string, Peer>;
   sendJSON: (frame: unknown) => boolean;
   apiListRoomMembers: (roomID: number) => Promise<{ roomId: number; members: User[] }>;
-  resolveSignalBundle: (targetUserID: number) => Promise<{
-    userId: number;
-    username?: string;
-    devices: Array<{
-      deviceId: string;
-      userId: number;
-      username?: string;
-      identityKeyJwk: JsonWebKey;
-      identitySigningPublicKeyJwk: JsonWebKey;
-      signedPreKey: {
-        keyId: number;
-        publicKeyJwk: JsonWebKey;
-        signature: string;
-        createdAt?: string;
-      };
-      oneTimePreKey?: {
-        keyId: number;
-        publicKeyJwk: JsonWebKey;
-        createdAt?: string;
-      };
-      updatedAt?: string;
-      oneTimePreKeyConsumed?: boolean;
-      oneTimePreKeyLow?: boolean;
-      oneTimePreKeysLeft?: number;
-    }>;
-    activeDeviceCount: number;
-    readyDeviceCount: number;
-    missingDeviceCount: number;
-    updatedAt?: string;
-  }>;
+  resolveSignalBundle: (targetUserID: number) => Promise<SignalPreKeyBundleList>;
   reportError: (reason: unknown, fallback: string) => void;
   setError: (value: string) => void;
   setInfo: (value: string) => void;
@@ -138,6 +109,8 @@ export function useSendQueue({
 
   const sendQueueRef = useRef<SendQueueItem[]>([]);
   const queueBusyRef = useRef(false);
+  const activeFlushTokenRef = useRef(0);
+  const nextDraftIDRef = useRef(-1);
 
   useEffect(() => {
     sendQueueRef.current = sendQueue;
@@ -164,8 +137,10 @@ export function useSendQueue({
     next: Partial<UIMessage> = {},
   ): UIMessage => {
     const now = new Date().toISOString();
+    const draftID = nextDraftIDRef.current;
+    nextDraftIDRef.current -= 1;
     return {
-      id: -Date.now(),
+      id: draftID,
       roomId: selectedRoomID ?? 0,
       senderId: authUserID ?? 0,
       senderUsername: authUsername,
@@ -249,15 +224,20 @@ export function useSendQueue({
     }
 
     queueBusyRef.current = true;
+    const flushToken = activeFlushTokenRef.current + 1;
+    activeFlushTokenRef.current = flushToken;
     const safetyTimer = window.setTimeout(() => {
-      queueBusyRef.current = false;
+      if (activeFlushTokenRef.current === flushToken) {
+        activeFlushTokenRef.current = flushToken + 1;
+        queueBusyRef.current = false;
+      }
     }, 30000);
     const queuedAtStart = sendQueueRef.current.filter(
       (item) => item.roomID === selectedRoomID && item.status !== 'failed',
     ).length;
 
     try {
-      while (true) {
+      while (activeFlushTokenRef.current === flushToken) {
         const target = sendQueueRef.current.find(
           (item) => item.roomID === selectedRoomID && item.status === 'queued',
         );
@@ -277,6 +257,9 @@ export function useSendQueue({
         const membersResult = await apiListRoomMembers(selectedRoomID).catch(() => {
           throw new Error('无法刷新房间成员，已停止发送以避免密钥不同步');
         });
+        if (activeFlushTokenRef.current !== flushToken) {
+          return;
+        }
         setRoomMembers(membersResult.members);
         const currentMembers = membersResult.members;
 
@@ -296,6 +279,9 @@ export function useSendQueue({
           recipientUserIDs,
           resolveSignalBundle,
         );
+        if (activeFlushTokenRef.current !== flushToken) {
+          return;
+        }
         const pendingCoverageError = pendingRecipientCoverageError(sessionStatus.pendingUserIDs);
         if (pendingCoverageError) {
           throw new Error(pendingCoverageError);
@@ -310,7 +296,11 @@ export function useSendQueue({
           authDeviceID,
           identity,
           sessionStatus.readyRecipients,
+          { roomID: selectedRoomID },
         );
+        if (activeFlushTokenRef.current !== flushToken) {
+          return;
+        }
         if (payload.signature) {
           await rememberOutgoingPlaintext(authUserID, selectedRoomID, payload.signature, target.text);
           void persistOutgoingContentKey(authUserID, selectedRoomID, payload.signature, rawContentKey);
@@ -320,6 +310,9 @@ export function useSendQueue({
           .filter((address) => !(address in payload.wrappedKeys));
         if (missingRecipients.length > 0) {
           throw new Error(`发送中止：密钥封装不完整 (${missingRecipients.join(',')})`);
+        }
+        if (activeFlushTokenRef.current !== flushToken) {
+          return;
         }
 
         const sent = sendJSON({
@@ -338,12 +331,16 @@ export function useSendQueue({
       }
 
       if (
-        filterQueueForRoom(sendQueueRef.current, selectedRoomID).length === 0
+        activeFlushTokenRef.current === flushToken
+        && filterQueueForRoom(sendQueueRef.current, selectedRoomID).length === 0
         && queuedAtStart > 1
       ) {
         setInfo(`已发送 ${queuedAtStart} 条排队消息`);
       }
     } catch (reason: unknown) {
+      if (activeFlushTokenRef.current !== flushToken) {
+        return;
+      }
       const sending = sendQueueRef.current.find(
         (item) => item.roomID === selectedRoomID && item.status === 'sending',
       );
@@ -368,7 +365,9 @@ export function useSendQueue({
       }
     } finally {
       window.clearTimeout(safetyTimer);
-      queueBusyRef.current = false;
+      if (activeFlushTokenRef.current === flushToken) {
+        queueBusyRef.current = false;
+      }
     }
   }, [
     apiListRoomMembers,

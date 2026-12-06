@@ -18,3 +18,10 @@ bin/e2ee-chat-backend
 .secrets_*.txt
 .deploy-*-plan.md
 .audit-*.md
+
+# Xcode per-user workspace state
+**/xcuserdata/
+*.xcuserstate
+
+# Local editor settings
+.vscode/

@@ -46,6 +46,18 @@ func (h *Hub) AddClient(client *Client) []PeerSnapshot {
 	return peers
 }
 
+func closeWebsocketConn(conn *websocket.Conn, code int, reason string, deadline time.Time) {
+	if conn == nil {
+		return
+	}
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, reason),
+		deadline,
+	)
+	_ = conn.Close()
+}
+
 func (h *Hub) KickUserDevice(userID int64, deviceID string, code int, reason string) {
 	h.mu.RLock()
 	targets := make([]*Client, 0, 4)
@@ -70,20 +82,56 @@ func (h *Hub) KickUserDevice(userID int64, deviceID string, code int, reason str
 
 	deadline := time.Now().Add(1 * time.Second)
 	for _, client := range targets {
-		_ = client.conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(code, reason),
-			deadline,
-		)
-		_ = client.conn.Close()
+		closeWebsocketConn(client.conn, code, reason, deadline)
 	}
 	for _, client := range summaryTargets {
-		_ = client.conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(code, reason),
-			deadline,
-		)
-		_ = client.conn.Close()
+		closeWebsocketConn(client.conn, code, reason, deadline)
+	}
+}
+
+func (h *Hub) KickUserOtherDevices(userID int64, exceptDeviceID string, code int, reason string) {
+	h.mu.RLock()
+	targets := make([]*Client, 0, 4)
+	summaryTargets := make([]*SummaryClient, 0, 2)
+	for _, roomClients := range h.rooms {
+		for client := range roomClients {
+			if client.userID == userID && client.deviceID != exceptDeviceID {
+				targets = append(targets, client)
+			}
+		}
+	}
+	for client := range h.summaryUsers[userID] {
+		if client.deviceID != exceptDeviceID {
+			summaryTargets = append(summaryTargets, client)
+		}
+	}
+	h.mu.RUnlock()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for _, client := range targets {
+		closeWebsocketConn(client.conn, code, reason, deadline)
+	}
+	for _, client := range summaryTargets {
+		closeWebsocketConn(client.conn, code, reason, deadline)
+	}
+}
+
+func (h *Hub) KickUser(userID int64, code int, reason string) {
+	h.KickUserOtherDevices(userID, "", code, reason)
+}
+
+func (h *Hub) KickRoom(roomID int64, code int, reason string) {
+	h.mu.RLock()
+	roomClients := h.rooms[roomID]
+	targets := make([]*Client, 0, len(roomClients))
+	for client := range roomClients {
+		targets = append(targets, client)
+	}
+	h.mu.RUnlock()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for _, client := range targets {
+		closeWebsocketConn(client.conn, code, reason, deadline)
 	}
 }
 
@@ -310,6 +358,26 @@ func (h *Hub) RemoveSummaryClient(client *SummaryClient) {
 	}
 }
 
+func (h *Hub) HasSummaryClient(userID int64, deviceID string) bool {
+	trimmedDeviceID := normalizeDeviceID(deviceID)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	clients, ok := h.summaryUsers[userID]
+	if !ok || len(clients) == 0 {
+		return false
+	}
+	if trimmedDeviceID == "" {
+		return true
+	}
+	for client := range clients {
+		if client.deviceID == trimmedDeviceID {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) UnicastSummary(userID int64, payload []byte) {
 	h.mu.RLock()
 	clients, ok := h.summaryUsers[userID]
@@ -396,20 +464,10 @@ func (h *Hub) Shutdown() {
 
 	deadline := time.Now().Add(1 * time.Second)
 	for _, client := range clients {
-		_ = client.conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"),
-			deadline,
-		)
-		_ = client.conn.Close()
+		closeWebsocketConn(client.conn, websocket.CloseGoingAway, "server shutting down", deadline)
 	}
 	for _, client := range summaryClients {
-		_ = client.conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"),
-			deadline,
-		)
-		_ = client.conn.Close()
+		closeWebsocketConn(client.conn, websocket.CloseGoingAway, "server shutting down", deadline)
 	}
 }
 

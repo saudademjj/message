@@ -1,8 +1,10 @@
 package server
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -70,6 +72,9 @@ func TestWithCORS(t *testing.T) {
 		if value := response.Header().Get("Access-Control-Allow-Origin"); value != "" {
 			t.Fatalf("unexpected allow origin for mismatched origin: %q", value)
 		}
+		if methods := response.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(methods, http.MethodPut) {
+			t.Fatalf("expected PUT in Access-Control-Allow-Methods, got %q", methods)
+		}
 	})
 }
 
@@ -79,25 +84,130 @@ func TestWithSecurityHeaders(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	app := &App{}
 
-	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	request.Header.Set("X-Forwarded-Proto", "https")
+	t.Run("ignores spoofed x-forwarded-proto when trustProxyHeaders is false", func(t *testing.T) {
+		app := &App{trustProxyHeaders: false}
+		request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		request.Header.Set("X-Forwarded-Proto", "https")
+		response := httptest.NewRecorder()
+		app.withSecurityHeaders(next).ServeHTTP(response, request)
+
+		headers := response.Header()
+		if headers.Get("Content-Security-Policy") == "" {
+			t.Fatalf("expected content security policy header")
+		}
+		if headers.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("unexpected x-content-type-options header: %q", headers.Get("X-Content-Type-Options"))
+		}
+		if headers.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("unexpected x-frame-options header: %q", headers.Get("X-Frame-Options"))
+		}
+		if headers.Get("Strict-Transport-Security") != "" {
+			t.Fatalf("must not emit HSTS from untrusted X-Forwarded-Proto header")
+		}
+	})
+
+	t.Run("emits HSTS when trustProxyHeaders is true or direct TLS", func(t *testing.T) {
+		app := &App{trustProxyHeaders: true}
+		request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		request.Header.Set("X-Forwarded-Proto", "https")
+		response := httptest.NewRecorder()
+		app.withSecurityHeaders(next).ServeHTTP(response, request)
+		if response.Header().Get("Strict-Transport-Security") == "" {
+			t.Fatalf("expected HSTS header when trustProxyHeaders is true")
+		}
+
+		directApp := &App{trustProxyHeaders: false}
+		tlsReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		tlsReq.TLS = &tls.ConnectionState{}
+		tlsResp := httptest.NewRecorder()
+		directApp.withSecurityHeaders(next).ServeHTTP(tlsResp, tlsReq)
+		if tlsResp.Header().Get("Strict-Transport-Security") == "" {
+			t.Fatalf("expected HSTS header on direct TLS connection")
+		}
+	})
+}
+
+func TestClearSessionCookiesMarksRefreshHttpOnly(t *testing.T) {
+	t.Parallel()
+
 	response := httptest.NewRecorder()
-	app.withSecurityHeaders(next).ServeHTTP(response, request)
+	clearSessionCookies(response, true)
+	cookies := response.Result().Cookies()
+	found := map[string]*http.Cookie{}
+	for _, c := range cookies {
+		found[c.Name] = c
+	}
+	if !found[authCookieName].HttpOnly {
+		t.Fatalf("expected auth cookie cleared with HttpOnly=true")
+	}
+	if !found[refreshCookieName].HttpOnly {
+		t.Fatalf("expected refresh cookie cleared with HttpOnly=true")
+	}
+	if found[csrfCookieName].HttpOnly {
+		t.Fatalf("expected csrf cookie cleared with HttpOnly=false")
+	}
+}
 
-	headers := response.Header()
-	if headers.Get("Content-Security-Policy") == "" {
-		t.Fatalf("expected content security policy header")
+func TestPendingDeviceBlockedFromSensitiveEndpoints(t *testing.T) {
+	t.Parallel()
+
+	app := &App{adminUsername: "admin"}
+	pendingAuth := AuthContext{
+		UserID:            2,
+		Username:          "alice",
+		Role:              "user",
+		DeviceID:          "device-pending-01",
+		DeviceTrustStatus: "pending",
 	}
-	if headers.Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("unexpected x-content-type-options header: %q", headers.Get("X-Content-Type-Options"))
+
+	t.Run("cannot revoke another device", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "/api/devices/device-approved-01", nil)
+		rec := httptest.NewRecorder()
+		app.handleDeviceSubroutes(rec, req, pendingAuth)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %d, got %d", http.StatusForbidden, rec.Code)
+		}
+	})
+
+	t.Run("cannot change password", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/account/password", strings.NewReader(`{"currentPassword":"oldpassword","newPassword":"newpassword"}`))
+		rec := httptest.NewRecorder()
+		app.handleAccountPassword(rec, req, pendingAuth)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %d, got %d", http.StatusForbidden, rec.Code)
+		}
+	})
+
+	t.Run("cannot create room", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/rooms", strings.NewReader(`{"name":"test"}`))
+		rec := httptest.NewRecorder()
+		app.handleRooms(rec, req, pendingAuth)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %d, got %d", http.StatusForbidden, rec.Code)
+		}
+	})
+
+	t.Run("cannot fetch messages", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/rooms/1/messages", nil)
+		rec := httptest.NewRecorder()
+		app.handleRoomMessages(rec, req, pendingAuth, 1)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %d, got %d", http.StatusForbidden, rec.Code)
+		}
+	})
+}
+
+func TestDecodeJSONRejectsOversizedBody(t *testing.T) {
+	t.Parallel()
+
+	huge := `{"username":"` + strings.Repeat("a", int(defaultMaxJSONBodyBytes)+128) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(huge))
+	var dst struct {
+		Username string `json:"username"`
 	}
-	if headers.Get("X-Frame-Options") != "DENY" {
-		t.Fatalf("unexpected x-frame-options header: %q", headers.Get("X-Frame-Options"))
-	}
-	if headers.Get("Strict-Transport-Security") == "" {
-		t.Fatalf("expected strict transport security header for secure requests")
+	if err := decodeJSON(req, &dst); err == nil {
+		t.Fatalf("expected oversized JSON body to be rejected")
 	}
 }
 

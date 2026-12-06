@@ -87,10 +87,10 @@ describe('ApiClient', () => {
 
     const api = new ApiClient('https://chat.example.com');
 
-    await expect(api.session()).rejects.toMatchObject<ApiError>({
+    await expect(api.session()).rejects.toMatchObject({
       code: 'network',
       status: null,
-    });
+    } satisfies Partial<ApiError>);
   });
 
   it('maps http failure payload to ApiError(http)', async () => {
@@ -101,11 +101,11 @@ describe('ApiClient', () => {
 
     const api = new ApiClient('https://chat.example.com');
 
-    await expect(api.listUsers()).rejects.toMatchObject<ApiError>({
+    await expect(api.listUsers()).rejects.toMatchObject({
       code: 'http',
       status: 403,
       message: 'forbidden',
-    });
+    } satisfies Partial<ApiError>);
   });
 
   it('updates the profile via PATCH with a JSON username body', async () => {

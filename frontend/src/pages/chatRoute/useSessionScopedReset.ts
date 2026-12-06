@@ -1,4 +1,7 @@
 import { useEffect, useRef } from 'react';
+import { clearMarkdownCache } from '../../markdown';
+import { clearOutgoingPlaintextMemoryCache } from '../../outgoingPlaintextCache';
+import { clearSecureMessageKeyCache } from '../../secureMessageStore';
 
 type UseSessionScopedResetArgs = {
   // The currently authenticated user id, or null when signed out.
@@ -47,8 +50,12 @@ export function useSessionScopedReset({
     if (previousUserID === authUserID) {
       return;
     }
-    // The previously authenticated user went away or changed: clear the store so
-    // no prior-account state leaks into the next session.
+    // The previously authenticated user went away or changed: clear the store
+    // and in-memory plaintext/key caches so no prior-account state leaks into
+    // the next session.
+    clearMarkdownCache();
+    clearSecureMessageKeyCache();
+    clearOutgoingPlaintextMemoryCache();
     resetSessionScopedState();
   }, [authUserID, resetSessionScopedState]);
 }

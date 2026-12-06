@@ -7,9 +7,19 @@ import (
 	"net/http"
 )
 
+const defaultMaxJSONBodyBytes int64 = 1 << 20
+
 func decodeJSON(r *http.Request, dst any) error {
+	return decodeJSONWithLimit(nil, r, dst, defaultMaxJSONBodyBytes)
+}
+
+func decodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	defer r.Body.Close()
-	decoder := json.NewDecoder(r.Body)
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONBodyBytes
+	}
+	limitedBody := http.MaxBytesReader(w, r.Body, maxBytes)
+	decoder := json.NewDecoder(limitedBody)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
 		return err

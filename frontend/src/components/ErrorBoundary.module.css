@@ -1,0 +1,38 @@
+.shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg-base);
+}
+
+.card {
+  width: min(440px, 100%);
+  padding: 40px;
+  text-align: left;
+  background: var(--bg-surface);
+  border: none;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+}
+
+.title {
+  margin: 14px 0 0;
+  font-size: 1.8rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+
+.lead {
+  color: var(--text-secondary);
+  font-size: 0.98rem;
+  line-height: 1.6;
+  margin: 14px 0 28px;
+}
+
+.card .primary-btn {
+  width: 100%;
+  padding: 13px 22px;
+  font-size: 0.98rem;
+}

@@ -18,6 +18,7 @@ export function ToastLayer({ toasts, onPause, onResume, onDismiss }: ToastLayerP
           onMouseEnter={() => onPause(toast.id)}
           onMouseLeave={() => onResume(toast.id)}
         >
+          <span className={styles.dot} aria-hidden="true" />
           <p>{toast.text}</p>
           <button
             aria-label="关闭提示"

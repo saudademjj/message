@@ -168,11 +168,11 @@ function DeviceListItem({
           {pending ? (
             <button
               className="ghost-btn"
-              disabled={busy || device.current}
+              disabled={busy}
               onClick={() => onApprove(device.deviceId)}
               type="button"
             >
-              批准设备
+              {device.current ? '批准当前设备' : '批准设备'}
             </button>
           ) : null}
           <button

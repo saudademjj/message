@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo } from 'react';
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
 import type { ApiClient } from '../../api';
 import type { AuthSession } from '../../contexts/AuthContext';
+import type { ActionDialogRequester } from '../../hooks/useActionDialog';
 import type { User } from '../../types';
 import { ADMIN_PAGE_SIZE } from './constants';
 
@@ -23,6 +24,7 @@ type UseAdminPanelControllerArgs = {
   setError: Dispatch<SetStateAction<string>>;
   setInfo: Dispatch<SetStateAction<string>>;
   reportError: (reason: unknown, fallback: string) => void;
+  requestConfirm: ActionDialogRequester['requestConfirm'];
 };
 
 export function useAdminPanelController({
@@ -43,6 +45,7 @@ export function useAdminPanelController({
   setError,
   setInfo,
   reportError,
+  requestConfirm,
 }: UseAdminPanelControllerArgs) {
   const filteredManagedUsers = useMemo(() => {
     const query = adminUserSearch.trim().toLowerCase();
@@ -69,7 +72,7 @@ export function useAdminPanelController({
   }, [adminPageCount, setAdminPage]);
 
   useEffect(() => {
-    if (!auth || auth.user.role !== 'admin') {
+    if (!auth || auth.user.role !== 'admin' || auth.device.trustStatus === 'pending') {
       setManagedUsers([]);
       setAdminModalOpen(false);
       setAdminUserSearch('');
@@ -152,7 +155,12 @@ export function useAdminPanelController({
       return;
     }
 
-    const confirmed = window.confirm(`确认删除用户 #${user.id} ${user.username}？相关房间成员关系与消息将被级联删除。`);
+    const confirmed = await requestConfirm({
+      title: '删除用户',
+      message: `确认删除用户 #${user.id} ${user.username}？相关房间成员关系与消息将被级联删除。`,
+      confirmLabel: '确认删除',
+      danger: true,
+    });
     if (!confirmed) {
       return;
     }
@@ -168,7 +176,7 @@ export function useAdminPanelController({
     } finally {
       setBusy(false);
     }
-  }, [api, auth, refreshManagedUsers, reportError, setBusy, setError, setInfo]);
+  }, [api, auth, refreshManagedUsers, reportError, requestConfirm, setBusy, setError, setInfo]);
 
   const handleDeleteManagedUserWrapper = useCallback((user: User) => {
     void handleDeleteManagedUser(user);

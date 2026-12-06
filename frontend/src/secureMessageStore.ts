@@ -1,4 +1,5 @@
 import type { ChatMessage } from './types';
+import { fromBase64, isCryptoKey, isObject, toBase64 } from './crypto/utils';
 
 const MESSAGE_DB_NAME = 'e2ee-chat-message-cache';
 const MESSAGE_DB_VERSION = 1;
@@ -33,34 +34,13 @@ const decoder = new TextDecoder();
 const userKeyCache = new Map<number, CryptoKey>();
 const pendingUserKeyLoads = new Map<number, Promise<CryptoKey | null>>();
 
+export function clearSecureMessageKeyCache(): void {
+  userKeyCache.clear();
+  pendingUserKeyLoads.clear();
+}
+
 function hasSecureStoreSupport(): boolean {
   return Boolean(window.isSecureContext && crypto?.subtle && window.indexedDB);
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function isCryptoKey(value: unknown): value is CryptoKey {
-  return typeof CryptoKey !== 'undefined' && value instanceof CryptoKey;
-}
-
-function toBase64(input: ArrayBuffer | Uint8Array): string {
-  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function fromBase64(input: string): ArrayBuffer {
-  const binary = atob(input);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
 
 function buildMessageRecordID(userID: number, messageID: number): string {
@@ -148,7 +128,7 @@ async function importMessageKeyFromRawB64(rawB64: string): Promise<CryptoKey | n
       'raw',
       fromBase64(rawB64),
       { name: 'AES-GCM', length: 256 },
-      true,
+      false,
       ['encrypt', 'decrypt'],
     );
   } catch {
@@ -206,7 +186,7 @@ async function readUserKeyFromDB(db: IDBDatabase, userID: number): Promise<Crypt
   });
 }
 
-async function writeUserKeyToDB(db: IDBDatabase, userID: number, key: CryptoKey): Promise<void> {
+async function writeUserKeyToDB(db: IDBDatabase, userID: number, key: CryptoKey): Promise<CryptoKey> {
   const putValue = (value: MessageKeyRecord) => new Promise<void>((resolve, reject) => {
     const tx = db.transaction(KEY_STORE, 'readwrite');
     tx.oncomplete = () => resolve();
@@ -220,20 +200,30 @@ async function writeUserKeyToDB(db: IDBDatabase, userID: number, key: CryptoKey)
         key,
         createdAt: new Date().toISOString(),
       });
-      return;
+      return key;
     } catch {
-      const keyRawB64 = await exportMessageKeyToRawB64(key);
+      // Fallback only for runtimes that cannot structured-clone a non-extractable CryptoKey.
+      const fallbackKey = key.extractable
+        ? key
+        : await crypto.subtle.generateKey(
+            { name: 'AES-GCM', length: 256 },
+            true,
+            ['encrypt', 'decrypt'],
+          );
+      const keyRawB64 = await exportMessageKeyToRawB64(fallbackKey);
       if (!keyRawB64) {
-        return;
+        return key;
       }
       await putValue({
         userID,
         keyRawB64,
         createdAt: new Date().toISOString(),
       });
+      return fallbackKey;
     }
   } catch {
     // IDB write failed — key cache miss is acceptable
+    return key;
   }
 }
 
@@ -266,15 +256,15 @@ async function getUserMessageKey(userID: number, createIfMissing: boolean): Prom
 
       const generated = await crypto.subtle.generateKey(
         { name: 'AES-GCM', length: 256 },
-        true,
+        false,
         ['encrypt', 'decrypt'],
       );
       if (!isCryptoKey(generated)) {
         throw new Error('failed to create local message cache key');
       }
-      await writeUserKeyToDB(db, userID, generated);
-      userKeyCache.set(userID, generated);
-      return generated;
+      const persistedKey = await writeUserKeyToDB(db, userID, generated);
+      userKeyCache.set(userID, persistedKey);
+      return persistedKey;
     } finally {
       db.close();
     }

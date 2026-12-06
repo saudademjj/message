@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useCryptoContext } from '../contexts/CryptoContext';
 import { useWebSocketContext } from '../contexts/WebSocketContext';
+import { useActionDialog } from '../hooks/useActionDialog';
 import { useChatStore } from '../stores/chatStore';
 import { ChatRouteLayout } from './chatRoute/ChatRouteLayout';
 import { useAdminPanelController } from './chatRoute/useAdminPanelController';
@@ -18,7 +19,8 @@ import { useChatRouteViewModel } from './chatRoute/useChatRouteViewModel';
 
 export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePageProps) {
   const navigate = useNavigate();
-  const { auth, logout, refreshSession, updateAuthUser } = useAuth();
+  const { auth, authInitialized, logout, refreshSession, updateAuthUser } = useAuth();
+  const actionDialog = useActionDialog();
   const {
     identity,
     identityReady,
@@ -101,6 +103,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
   const { roomsController, sendQueueController, messagesController, devicesController } = useChatRouteDataControllers({
     api,
     auth,
+    refreshSession,
     routeMode,
     roomIDFromRoute,
     navigate,
@@ -127,6 +130,8 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
     setReplyTarget,
     setDraft,
     typingIdleTimerRef,
+    requestConfirm: actionDialog.requestConfirm,
+    requestPrompt: actionDialog.requestPrompt,
   });
 
   const adminController = useAdminPanelController({
@@ -147,6 +152,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
     setError,
     setInfo,
     reportError,
+    requestConfirm: actionDialog.requestConfirm,
   });
 
   // FIX: after a username change, force the active room socket to reconnect so
@@ -231,6 +237,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
     adminModalCardRef,
     deviceModalCardRef,
     profileModalCardRef,
+    actionDialogCardRef: actionDialog.dialogModalRef,
     sidebarOpen: state.sidebarOpen,
     isMobileInputMode: state.isMobileInputMode,
     peerPanelOpen: state.peerPanelOpen,
@@ -238,6 +245,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
     adminModalOpen,
     deviceModalOpen: devicesController.deviceModalOpen,
     profileModalOpen: profileController.profileModalOpen,
+    actionDialogOpen: Boolean(actionDialog.dialog),
     themeMode: state.themeMode,
     error,
     info,
@@ -252,6 +260,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
     clearWsError,
     setNotificationPermission,
     auth,
+    authInitialized,
     routeMode,
     navigate,
     chatPathForRoom,
@@ -263,6 +272,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
     setPeerPanelOpen,
     closeDeviceModal: devicesController.closeDeviceModal,
     closeProfileModal: profileController.closeProfileModal,
+    closeActionDialog: actionDialog.cancelDialog,
     closeSidebar,
     setIsMobileInputMode: state.setIsMobileInputMode,
     setSidebarOpen,
@@ -300,6 +310,7 @@ export function ChatRoutePage({ api, routeMode, roomIDFromRoute }: ChatRoutePage
       adminController={adminController}
       composerController={composerController}
       profileController={profileController}
+      actionDialog={actionDialog}
       viewModel={viewModel}
       ui={{
         sidebarOpen: state.sidebarOpen,

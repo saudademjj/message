@@ -1,26 +1,36 @@
 {
     admin off
     auto_https disable_redirects
-    default_sni {$CHAT_SITE_SNI:chat.example.com}
+    default_sni {$CHAT_SITE_SNI:localhost}
 }
 
-{$CHAT_SITE_ADDR:https://chat.example.com:8443} {
-    tls {$CHAT_TLS_CERT:/opt/e2ee-chat/certs/fullchain.crt} {$CHAT_TLS_KEY:/opt/e2ee-chat/certs/private.key}
+{$CHAT_SITE_ADDR:https://localhost:8443} {
+    tls {$CHAT_TLS_CERT:/etc/e2ee-chat/certs/fullchain.crt} {$CHAT_TLS_KEY:/etc/e2ee-chat/certs/private.key}
     encode gzip
+
+    header {
+        Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: wss:; form-action 'self'; upgrade-insecure-requests"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
 
     @api path /api/*
     @ws path /ws /ws/*
 
     handle @api {
-        reverse_proxy 127.0.0.1:8081
+        reverse_proxy {$CHAT_BACKEND_UPSTREAM:127.0.0.1:8081}
     }
 
     handle @ws {
-        reverse_proxy 127.0.0.1:8081
+        reverse_proxy {$CHAT_BACKEND_UPSTREAM:127.0.0.1:8081}
     }
 
     handle {
-        root * {$CHAT_WEB_ROOT:/opt/e2ee-chat/frontend/dist}
+        root * {$CHAT_FRONTEND_DIST:/srv/e2ee-chat/frontend/dist}
         try_files {path} /index.html
         file_server
     }

@@ -12,6 +12,10 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// Precomputed valid bcrypt hash (cost 10) used to equalize login response
+// timing when a username does not exist, preventing username enumeration.
+var dummyLoginBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+
 func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -74,10 +78,12 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		req.Username,
 	).Scan(&userID, &hash, &role)
 	if err != nil {
+		_ = bcrypt.CompareHashAndPassword(dummyLoginBcryptHash, []byte(req.Password))
 		respondJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
 		return
 	}
 	if role != "admin" && role != "user" {
+		_ = bcrypt.CompareHashAndPassword(dummyLoginBcryptHash, []byte(req.Password))
 		respondJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
 		return
 	}
@@ -90,7 +96,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	loginDevice, err := a.upsertLoginDevice(
 		ctx,
 		userID,
-		deviceIDFromRequest(r),
+		deviceIDFromLogin(r),
 		normalizeDeviceName(r.Header.Get("X-Device-Name"), buildDefaultDeviceName(r)),
 	)
 	if err != nil {
@@ -113,17 +119,22 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to initialize session"})
 		return
 	}
+	secure := isSecureRequest(r, a.trustProxyHeaders)
 	setSessionCookies(
 		w,
 		tokenString,
 		refreshToken,
 		csrfToken,
-		isSecureRequest(r),
+		secure,
 		a.effectiveAccessTokenTTL(),
 		a.effectiveRefreshTokenTTL(),
 	)
-	setDeviceCookie(w, loginDevice.DeviceID, isSecureRequest(r))
+	setDeviceCookie(w, loginDevice.DeviceID, secure)
 
+	trustStatus := strings.TrimSpace(loginDevice.TrustStatus)
+	if trustStatus == "" {
+		trustStatus = "approved"
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
 			"id":       userID,
@@ -135,6 +146,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			"deviceName":     loginDevice.DeviceName,
 			"sessionVersion": loginDevice.SessionVersion,
 			"lastSeenAt":     loginDevice.LastSeenAt.UTC().Format(time.RFC3339Nano),
+			"trustStatus":    trustStatus,
 		},
 	})
 }
@@ -143,6 +155,10 @@ func (a *App) handleSession(w http.ResponseWriter, r *http.Request, auth AuthCon
 	if r.Method != http.MethodGet {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
+	}
+	trustStatus := strings.TrimSpace(auth.DeviceTrustStatus)
+	if trustStatus == "" {
+		trustStatus = "approved"
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
@@ -155,6 +171,7 @@ func (a *App) handleSession(w http.ResponseWriter, r *http.Request, auth AuthCon
 			"deviceName":     auth.DeviceName,
 			"sessionVersion": auth.DeviceSessionVersion,
 			"lastSeenAt":     auth.DeviceLastSeenAt.UTC().Format(time.RFC3339Nano),
+			"trustStatus":    trustStatus,
 		},
 	})
 }
@@ -205,17 +222,22 @@ func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	secure := isSecureRequest(r, a.trustProxyHeaders)
 	setSessionCookies(
 		w,
 		accessToken,
 		rotatedRefreshToken,
 		csrfToken,
-		isSecureRequest(r),
+		secure,
 		a.effectiveAccessTokenTTL(),
 		a.effectiveRefreshTokenTTL(),
 	)
-	setDeviceCookie(w, auth.DeviceID, isSecureRequest(r))
+	setDeviceCookie(w, auth.DeviceID, secure)
 
+	refreshTrustStatus := strings.TrimSpace(auth.DeviceTrustStatus)
+	if refreshTrustStatus == "" {
+		refreshTrustStatus = "approved"
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
 			"id":       auth.UserID,
@@ -227,6 +249,7 @@ func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			"deviceName":     auth.DeviceName,
 			"sessionVersion": auth.DeviceSessionVersion,
 			"lastSeenAt":     auth.DeviceLastSeenAt.UTC().Format(time.RFC3339Nano),
+			"trustStatus":    refreshTrustStatus,
 		},
 	})
 }
@@ -244,7 +267,7 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if refreshToken != "" {
+	if refreshToken != "" && a.db != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		if err := a.revokeRefreshToken(ctx, refreshToken); err != nil {
 			cancel()
@@ -253,7 +276,20 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 		cancel()
 	}
-	clearSessionCookies(w, isSecureRequest(r))
+	if accessToken != "" && len(a.jwtSecret) > 0 {
+		if claims, err := a.parseToken(accessToken); err == nil {
+			if a.db != nil {
+				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				_ = a.bumpDeviceSessionVersion(ctx, claims.UserID, claims.DeviceID)
+				_ = a.revokeRefreshTokensForDevice(ctx, claims.UserID, claims.DeviceID)
+				cancel()
+			}
+			if a.hub != nil {
+				a.hub.KickUserDevice(claims.UserID, claims.DeviceID, 4001, "logged out")
+			}
+		}
+	}
+	clearSessionCookies(w, isSecureRequest(r, a.trustProxyHeaders))
 	respondJSON(w, http.StatusOK, map[string]any{"loggedOut": true})
 }
 
@@ -290,6 +326,10 @@ ORDER BY id ASC
 			}
 			user.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
 			users = append(users, user)
+		}
+		if err := rows.Err(); err != nil {
+			respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to iterate user list"})
+			return
 		}
 		respondJSON(w, http.StatusOK, map[string]any{"users": users})
 
@@ -342,7 +382,7 @@ VALUES ($1, $2, $3)
 RETURNING id, created_at
 `, req.Username, string(hash), req.Role).Scan(&userID, &createdAt)
 		if err != nil {
-			if strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+			if isUniqueViolation(err) {
 				respondJSON(w, http.StatusConflict, map[string]any{"error": "username already exists"})
 				return
 			}
@@ -425,6 +465,10 @@ func (a *App) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, auth
 		}
 		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to delete user"})
 		return
+	}
+
+	if a.hub != nil {
+		a.hub.KickUser(deletedID, 4004, "account deleted")
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type roomAccessDecision struct {
@@ -50,6 +52,10 @@ func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
 	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
+	}
 	value := strings.ToLower(err.Error())
 	return strings.Contains(value, "duplicate key value") || strings.Contains(value, "sqlstate 23505")
 }
@@ -78,6 +84,9 @@ func (a *App) handleRooms(w http.ResponseWriter, r *http.Request, auth AuthConte
 		respondJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
 
 	case http.MethodPost:
+		if !a.requireApprovedDevice(w, auth) {
+			return
+		}
 		var req struct {
 			Name string `json:"name"`
 		}
@@ -187,6 +196,9 @@ func (a *App) handleDeleteRoom(w http.ResponseWriter, r *http.Request, auth Auth
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
@@ -225,12 +237,19 @@ func (a *App) handleDeleteRoom(w http.ResponseWriter, r *http.Request, auth Auth
 		return
 	}
 
+	if a.hub != nil {
+		a.hub.KickRoom(deletedID, 4003, "room deleted")
+	}
+
 	respondJSON(w, http.StatusOK, map[string]any{"deleted": true, "roomId": deletedID})
 }
 
 func (a *App) handleJoinRoom(w http.ResponseWriter, r *http.Request, auth AuthContext, roomID int64) {
 	if r.Method != http.MethodPost {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 
@@ -269,6 +288,9 @@ func (a *App) handleJoinRoom(w http.ResponseWriter, r *http.Request, auth AuthCo
 func (a *App) handleRoomInvite(w http.ResponseWriter, r *http.Request, auth AuthContext, roomID int64) {
 	if r.Method != http.MethodPost {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 
@@ -319,6 +341,9 @@ func (a *App) handleInviteJoin(w http.ResponseWriter, r *http.Request, auth Auth
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
 
 	var req struct {
 		InviteToken string `json:"inviteToken"`
@@ -367,6 +392,16 @@ func (a *App) handleInviteJoin(w http.ResponseWriter, r *http.Request, auth Auth
 		})
 		return
 	}
+	if claims.CreatedBy > 0 {
+		if err := a.ensureMembership(ctx, claims.CreatedBy, roomID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invite creator is no longer a room member"})
+				return
+			}
+			respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to verify invite creator"})
+			return
+		}
+	}
 
 	if _, err := a.db.ExecContext(ctx,
 		`INSERT INTO room_members(room_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
@@ -392,6 +427,9 @@ func (a *App) handleInviteJoin(w http.ResponseWriter, r *http.Request, auth Auth
 func (a *App) handleRoomMessages(w http.ResponseWriter, r *http.Request, auth AuthContext, roomID int64) {
 	if r.Method != http.MethodGet {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 
@@ -502,6 +540,10 @@ SELECT m.id, m.room_id, m.sender_id, u.username, m.payload, e.wrapped_key, m.cre
 		}
 		messages = append(messages, message)
 	}
+	if err := rows.Err(); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to iterate messages"})
+		return
+	}
 
 	hasMore := len(messages) > int(limit)
 	if hasMore {
@@ -569,6 +611,9 @@ func (a *App) handleRoomMembers(w http.ResponseWriter, r *http.Request, auth Aut
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -612,6 +657,10 @@ ORDER BY u.id ASC
 		}
 		item.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
 		members = append(members, item)
+	}
+	if err := rows.Err(); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to iterate room members"})
+		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{

@@ -6,9 +6,12 @@ import (
 	"time"
 )
 
-func isSecureRequest(r *http.Request) bool {
+func isSecureRequest(r *http.Request, trustProxyHeaders bool) bool {
 	if r.TLS != nil {
 		return true
+	}
+	if !trustProxyHeaders {
+		return false
 	}
 	forwardedProto := strings.TrimSpace(strings.ToLower(r.Header.Get("X-Forwarded-Proto")))
 	if forwardedProto == "" {
@@ -74,7 +77,7 @@ func clearSessionCookies(w http.ResponseWriter, secure bool) {
 			Value:    "",
 			Path:     "/",
 			MaxAge:   -1,
-			HttpOnly: cookieName == authCookieName,
+			HttpOnly: cookieName == authCookieName || cookieName == refreshCookieName,
 			Secure:   secure,
 			SameSite: http.SameSiteStrictMode,
 		})

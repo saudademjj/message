@@ -46,6 +46,7 @@ func (a *App) authenticateWebSocketRequest(r *http.Request) (AuthContext, int, s
 		Role:                 role,
 		DeviceID:             device.DeviceID,
 		DeviceName:           device.DeviceName,
+		DeviceTrustStatus:    device.TrustStatus,
 		DeviceSessionVersion: device.SessionVersion,
 		DeviceLastSeenAt:     device.LastSeenAt,
 		TokenExpiresAt:       claims.ExpiresAt.Time,

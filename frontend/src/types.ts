@@ -56,6 +56,8 @@ export interface CipherPayload {
   contentType?: string;
   senderDeviceId?: string;
   encryptionScheme?: string;
+  roomId?: number;
+  senderUserId?: number;
 }
 
 export interface ChatMessage {

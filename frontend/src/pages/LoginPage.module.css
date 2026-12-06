@@ -1,122 +1,97 @@
 .shell {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-items: center;
   padding: 24px;
   position: relative;
   overflow: hidden;
-  background: radial-gradient(circle at 50% 10%, rgba(15, 109, 255, 0.05), transparent 60%);
+  background: var(--bg-base);
 }
 
-.orb {
-  position: absolute;
-  border-radius: var(--radius-full);
-  filter: blur(80px);
-  pointer-events: none;
-  opacity: 0.6;
-}
-
-.orbA {
-  width: 50vw;
-  height: 50vw;
-  max-width: 600px;
-  max-height: 600px;
-  left: -10vw;
-  top: -10vw;
-  background: var(--gradient-primary);
-  animation: loginFloat 20s ease-in-out infinite;
-}
-
+/* Decorative orbs removed for a solid, professional surface. */
+.orb,
+.orbA,
 .orbB {
-  width: 45vw;
-  height: 45vw;
-  max-width: 500px;
-  max-height: 500px;
-  right: -5vw;
-  bottom: -15vw;
-  background: var(--gradient-success);
-  animation: loginFloat 25s ease-in-out infinite reverse;
-}
-
-@keyframes loginFloat {
-  0%,
-  100% {
-    transform: translate(0, 0) scale(1);
-  }
-
-  33% {
-    transform: translate(30px, -50px) scale(1.05);
-  }
-
-  66% {
-    transform: translate(-20px, 20px) scale(0.95);
-  }
+  display: none;
 }
 
 .card {
-  width: min(480px, 100%);
-  padding: 40px;
+  width: min(440px, 100%);
+  padding: 44px 40px;
   z-index: 1;
-  text-align: center;
-  animation: loginEnter 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+  text-align: left;
+  background: var(--bg-surface);
+  border: none;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+  animation: loginEnter 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
 }
 
 @keyframes loginEnter {
   from {
     opacity: 0;
-    transform: translateY(16px) scale(0.98);
+    transform: translateY(12px);
   }
 
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
 .title {
-  margin: 16px 0;
-  font-size: clamp(2.5rem, 5vw, 3.5rem);
-  line-height: 1;
-  background: linear-gradient(to right, var(--text-primary), var(--text-tertiary));
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+  margin: 14px 0 0;
+  font-size: clamp(2rem, 4vw, 2.6rem);
+  line-height: 1.08;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
 }
 
 .title span {
   display: block;
-  font-size: 0.45em;
-  margin-top: 8px;
-  font-weight: 500;
-  letter-spacing: 0.05em;
-  -webkit-text-fill-color: var(--text-secondary);
+  font-size: 0.42em;
+  margin-top: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
 }
 
 .lead {
   color: var(--text-secondary);
-  font-size: 1.05rem;
-  margin-bottom: 32px;
+  font-size: 0.98rem;
+  line-height: 1.6;
+  margin: 16px 0 28px;
 }
 
 .inviteHint {
-  margin-top: -16px;
-  margin-bottom: 20px;
-  font-size: 0.9rem;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  border-radius: var(--radius-md);
+  margin-top: -12px;
+  margin-bottom: 22px;
+  font-size: 0.88rem;
+  border: none;
+  border-left: 3px solid var(--accent-primary);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   padding: 10px 12px;
 }
 
 .form {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 18px;
   text-align: left;
+}
+
+.form .primary-btn {
+  margin-top: 4px;
+  width: 100%;
+  padding: 13px 22px;
+  font-size: 0.98rem;
 }
 
 @media (max-width: 640px) {
   .card {
-    padding: 32px 24px;
-    border-radius: var(--radius-xl);
+    padding: 30px 22px;
   }
 }

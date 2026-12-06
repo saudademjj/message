@@ -17,6 +17,27 @@ const SECURE_STORE_UNAVAILABLE_MESSAGE = '本地安全密钥存储不可用，�
 const SECURE_STORE_READ_FAILED_MESSAGE = '本地安全密钥读取失败，请刷新页面后重新登录';
 const SECURE_STORE_WRITE_FAILED_MESSAGE = '本地安全密钥持久化失败，请刷新页面后重新登录';
 
+const sessionLocks = new Map<string, Promise<void>>();
+
+export async function withSessionLock<T>(sessionID: string, fn: () => Promise<T>): Promise<T> {
+  const previous = sessionLocks.get(sessionID) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  sessionLocks.set(sessionID, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sessionLocks.get(sessionID) === chained) {
+      sessionLocks.delete(sessionID);
+    }
+  }
+}
+
 function toSecureStoreError(reason: unknown, fallback: string): Error {
   if (reason instanceof Error && reason.message.trim()) {
     return new Error(`${fallback} (${reason.message.trim()})`);
@@ -409,6 +430,9 @@ export function normalizeSession(raw: unknown): RatchetSessionRecord | null {
     peerIdentitySigningPublicKeyJwk,
     pendingPreKey: normalizePendingPreKey(raw.pendingPreKey),
     isSelfSession: Boolean(raw.isSelfSession),
+    selfSeedVersion: Number.isFinite(Number(raw.selfSeedVersion)) && Number(raw.selfSeedVersion) > 0
+      ? Math.floor(Number(raw.selfSeedVersion))
+      : undefined,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
   };
 }

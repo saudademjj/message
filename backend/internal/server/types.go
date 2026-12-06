@@ -36,19 +36,23 @@ const (
 )
 
 type App struct {
-	db                *sql.DB
-	hub               *Hub
-	jwtSecret         []byte
-	corsOrigin        string
-	adminUsername     string
-	loginIPLimiter    *keyedRateLimiter
-	loginUserLimiter  *keyedRateLimiter
-	wsConnectLimiter  *keyedRateLimiter
-	ciphertextLimiter *keyedRateLimiter
-	trustProxyHeaders bool
-	accessTokenTTL    time.Duration
-	refreshTokenTTL   time.Duration
-	upgrader          websocket.Upgrader
+	db                 *sql.DB
+	hub                *Hub
+	jwtSecret          []byte
+	corsOrigin         string
+	adminUsername      string
+	loginIPLimiter     *keyedRateLimiter
+	loginUserLimiter   *keyedRateLimiter
+	wsConnectLimiter   *keyedRateLimiter
+	ciphertextLimiter  *keyedRateLimiter
+	bundleFetchLimiter *keyedRateLimiter
+	trustProxyHeaders  bool
+	accessTokenTTL     time.Duration
+	refreshTokenTTL    time.Duration
+	upgrader           websocket.Upgrader
+	bgWg               sync.WaitGroup
+	deviceTouchMu      sync.Mutex
+	deviceTouchAt      map[string]time.Time
 }
 
 type Claims struct {
@@ -66,6 +70,7 @@ type AuthContext struct {
 	Role                 string
 	DeviceID             string
 	DeviceName           string
+	DeviceTrustStatus    string
 	DeviceSessionVersion int
 	DeviceLastSeenAt     time.Time
 	TokenExpiresAt       time.Time
@@ -87,23 +92,29 @@ type Broadcaster interface {
 	BroadcastToRooms(roomIDs []int64, payload []byte)
 	AddSummaryClient(client *SummaryClient)
 	RemoveSummaryClient(client *SummaryClient)
+	HasSummaryClient(userID int64, deviceID string) bool
 	UnicastSummary(userID int64, payload []byte)
 	UnicastSummaryToDevice(userID int64, deviceID string, payload []byte)
 	KickUserDevice(userID int64, deviceID string, code int, reason string)
+	KickUserOtherDevices(userID int64, exceptDeviceID string, code int, reason string)
+	KickUser(userID int64, code int, reason string)
+	KickRoom(roomID int64, code int, reason string)
 	Shutdown()
 }
 
 type Client struct {
-	app        *App
-	conn       *websocket.Conn
-	send       chan []byte
-	userID     int64
-	username   string
-	deviceID   string
-	deviceName string
-	roomID     int64
-	sessionVer int
-	tokenExp   time.Time
+	app         *App
+	conn        *websocket.Conn
+	send        chan []byte
+	done        chan struct{}
+	userID      int64
+	username    string
+	deviceID    string
+	deviceName  string
+	trustStatus string
+	roomID      int64
+	sessionVer  int
+	tokenExp    time.Time
 
 	mu               sync.RWMutex
 	publicKey        json.RawMessage
@@ -114,6 +125,7 @@ type SummaryClient struct {
 	app        *App
 	conn       *websocket.Conn
 	send       chan []byte
+	done       chan struct{}
 	userID     int64
 	username   string
 	deviceID   string
@@ -162,6 +174,8 @@ type CipherPayload struct {
 	ContentType         string                `json:"contentType,omitempty"`
 	SenderDeviceID      string                `json:"senderDeviceId,omitempty"`
 	EncryptionScheme    string                `json:"encryptionScheme,omitempty"`
+	RoomID              int64                 `json:"roomId,omitempty"`
+	SenderUserID        int64                 `json:"senderUserId,omitempty"`
 }
 
 type WSIncoming struct {
@@ -175,6 +189,8 @@ type WSIncoming struct {
 	Signature             string                `json:"signature,omitempty"`
 	AckSignature          string                `json:"ackSignature,omitempty"`
 	MessageID             int64                 `json:"messageId,omitempty"`
+	RoomID                int64                 `json:"roomId,omitempty"`
+	SenderUserID          int64                 `json:"senderUserId,omitempty"`
 	PublicKeyJWK          json.RawMessage       `json:"publicKeyJwk,omitempty"`
 	SigningPublicKeyJWK   json.RawMessage       `json:"signingPublicKeyJwk,omitempty"`
 	ContentType           string                `json:"contentType,omitempty"`

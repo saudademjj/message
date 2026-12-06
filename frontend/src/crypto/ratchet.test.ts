@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  computeSafetyNumber,
   decryptPayload,
   decryptPayloadWithContentKey,
   encryptForRecipients,
   ensureRatchetSessionsForRecipients,
   ensureSelfSession,
   loadOrCreateIdentityForDevice,
+  replenishOneTimePreKeysIfNeeded,
   resetRatchetSession,
   wrapContentKeyForRecipient,
   rotateIdentityIfNeeded,
@@ -13,6 +15,7 @@ import {
   type SignalPreKeyBundle,
   type SignalPreKeyBundleList,
 } from './index';
+import { consumeOneTimePreKey } from './identity';
 import { normalizeECDSASignatureForTransport } from './signature';
 import { readSession } from './store';
 import { canonicalCipherPayloadForSignature, toBase64 } from './utils';
@@ -473,5 +476,115 @@ describe('signal core ratchet flows', () => {
     expect(rebuiltSession.rootKey).toBe(firstRoot);
     expect(rebuiltSession.sendChainKey).toBe(firstSendChain);
     expect(rebuiltSession.isSelfSession).toBe(true);
+    expect(rebuiltSession.selfSeedVersion).toBe(2);
+
+    // Verify self-session seed is NOT derivable from public metadata alone:
+    // the legacy public-only SHA-256 -> HKDF formula must produce a different root key.
+    const legacySeed = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(JSON.stringify({
+        deviceID: 'alice-only-device',
+        identityPublicKeyJwk: alice.publicKeyJwk,
+        signingPublicKeyJwk: alice.signingPublicKeyJwk,
+        type: 'e2ee-chat-self-session-seed-v1',
+        userID: 401,
+      })),
+    );
+    const legacyBase = await crypto.subtle.importKey('raw', legacySeed, 'HKDF', false, ['deriveBits']);
+    const legacyRoot = await crypto.subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new Uint8Array(32),
+        info: new TextEncoder().encode('e2ee-chat-dr-root-v1'),
+      },
+      legacyBase,
+      256,
+    );
+    expect(rebuiltSession.rootKey).not.toBe(toBase64(legacyRoot));
+  });
+
+  it('rejects silent peer signing key substitution on an established session', async () => {
+    const alice = await loadOrCreateIdentityForDevice(411, 'alice-main');
+    const bob = await loadOrCreateIdentityForDevice(412, 'bob-main');
+    const mallory = await loadOrCreateIdentityForDevice(413, 'mallory-main');
+
+    const sessionStatus = await ensureRatchetSessionsForRecipients(
+      411,
+      'alice-main',
+      alice,
+      [412],
+      async () => toBundleList(412, 'bob', [bob]),
+    );
+    const msg1 = await encryptForRecipients('first', 411, 'alice-main', alice, sessionStatus.readyRecipients, { roomID: 7 });
+    await expect(decryptPayload(msg1, 412, 'bob-main', 411, 'alice-main', bob, 7)).resolves.toBe('first');
+
+    // Cross-room replay must be rejected when roomId is bound.
+    const msg2 = await encryptForRecipients('second', 411, 'alice-main', alice, sessionStatus.readyRecipients, { roomID: 7 });
+    await expect(decryptPayload(msg2, 412, 'bob-main', 411, 'alice-main', bob, 8)).rejects.toThrow(
+      'message room binding mismatch',
+    );
+
+    // Substituting senderSigningPublicKeyJwk on a prekey message must fail.
+    const spoofedPreKey = await signPayloadForTest(
+      {
+        ...msg2,
+        senderSigningPublicKeyJwk: mallory.signingPublicKeyJwk,
+      },
+      mallory.signingPrivateKey,
+    );
+    await expect(decryptPayload(spoofedPreKey, 412, 'bob-main', 411, 'alice-main', bob, 7)).rejects.toThrow(
+      'prekey message signing identity mismatch',
+    );
+
+    // Once Bob replies, Alice clears pendingPreKey and sends regular ratchet frames.
+    const bobReply = await encryptForRecipients(
+      'reply',
+      412,
+      'bob-main',
+      bob,
+      [{ userID: 411, deviceID: 'alice-main' }],
+      { roomID: 7 },
+    );
+    await expect(decryptPayload(bobReply, 411, 'alice-main', 412, 'bob-main', alice, 7)).resolves.toBe('reply');
+
+    const msg3 = await encryptForRecipients('third', 411, 'alice-main', alice, sessionStatus.readyRecipients, { roomID: 7 });
+    const spoofedEstablished = await signPayloadForTest(
+      {
+        ...msg3,
+        senderSigningPublicKeyJwk: mallory.signingPublicKeyJwk,
+      },
+      mallory.signingPrivateKey,
+    );
+    await expect(decryptPayload(spoofedEstablished, 412, 'bob-main', 411, 'alice-main', bob, 7)).rejects.toThrow(
+      'peer signing identity mismatch',
+    );
+  });
+
+  it('replenishes depleted one-time prekeys and reports replenished=true', async () => {
+    const alice = await loadOrCreateIdentityForDevice(421, 'alice-opk');
+    // Consume all but 4 OPKs so pool drops below threshold (minAvailable=8).
+    const toConsume = alice.oneTimePreKeys.slice(4);
+    for (const opk of toConsume) {
+      await consumeOneTimePreKey(alice, opk.keyID);
+    }
+    expect(alice.oneTimePreKeys.length).toBe(4);
+
+    const { identity: replenishedIdentity, replenished } = await replenishOneTimePreKeysIfNeeded(421, 'alice-opk', 8);
+    expect(replenished).toBe(true);
+    expect(replenishedIdentity.oneTimePreKeys.length).toBe(96);
+
+    const second = await replenishOneTimePreKeysIfNeeded(421, 'alice-opk', 8);
+    expect(second.replenished).toBe(false);
+  });
+
+  it('computes symmetric 60-digit safety number locally on the client', async () => {
+    const alice = await loadOrCreateIdentityForDevice(431, 'alice-sn');
+    const bob = await loadOrCreateIdentityForDevice(432, 'bob-sn');
+    const ab = await computeSafetyNumber(431, alice.publicKeyJwk, 432, bob.publicKeyJwk);
+    const ba = await computeSafetyNumber(432, bob.publicKeyJwk, 431, alice.publicKeyJwk);
+    expect(ab).toBe(ba);
+    expect(ab.split(' ')).toHaveLength(12);
+    expect(ab).toMatch(/^\d{5}( \d{5}){11}$/);
   });
 });

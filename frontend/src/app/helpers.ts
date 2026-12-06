@@ -15,12 +15,14 @@ export function stripEmoji(text: string): string {
 }
 
 const AVATAR_BACKGROUNDS = [
-  'linear-gradient(140deg, #0f6dff, #1fc6e3)',
-  'linear-gradient(140deg, #ff6b35, #ffae42)',
-  'linear-gradient(140deg, #0fae8e, #49d6a4)',
-  'linear-gradient(140deg, #dc2f8f, #ff7b9c)',
-  'linear-gradient(140deg, #5140ff, #7c79ff)',
-  'linear-gradient(140deg, #1b2a41, #32567a)',
+  '#4f46e5',
+  '#0e7490',
+  '#b45309',
+  '#be185d',
+  '#15803d',
+  '#7c3aed',
+  '#0f766e',
+  '#9f1239',
 ];
 
 export function getInitialThemeMode(): ThemeMode {

@@ -330,3 +330,56 @@ func TestVerifyCipherSignatureV4AllowsSingleEnvelope(t *testing.T) {
 		t.Fatalf("expected verifyCipherSignature to fail for tampered V4 ciphertext")
 	}
 }
+
+func TestValidateECP256PublicJWK(t *testing.T) {
+	_, validJWK := makeECDSAP256JWK(t)
+	if err := validateECP256PublicJWK(validJWK); err != nil {
+		t.Fatalf("expected valid P-256 public JWK, got %v", err)
+	}
+
+	var withPrivate map[string]any
+	if err := json.Unmarshal(validJWK, &withPrivate); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	withPrivate["d"] = "secret-private-scalar"
+	if err := validateECP256PublicJWK(mustJSONRaw(t, withPrivate)); err == nil {
+		t.Fatalf("expected JWK containing private key field 'd' to be rejected")
+	}
+
+	if err := validateECP256PublicJWK(json.RawMessage(`123`)); err == nil {
+		t.Fatalf("expected non-object JWK to be rejected")
+	}
+}
+
+func TestVerifyCipherSignatureBindsRoomAndSenderWhenPresent(t *testing.T) {
+	privateKey, signingJWK := makeECDSAP256JWK(t)
+	payload := CipherPayload{
+		Version:      4,
+		Ciphertext:   "ciphertext-value",
+		MessageIV:    "iv-value",
+		RoomID:       42,
+		SenderUserID: 9,
+		WrappedKeys: map[string]WrappedKey{
+			"9:mobile": {IV: "iv", WrappedKey: "wk", RecipientAAD: "9:mobile"},
+		},
+		SenderPublicJWK:     signingJWK,
+		SenderSigningPubJWK: signingJWK,
+		ContentType:         "text/plain",
+		SenderDeviceID:      "mobile",
+		EncryptionScheme:    "DOUBLE_RATCHET_V1",
+	}
+	canonical, err := canonicalSignaturePayload(payload)
+	if err != nil {
+		t.Fatalf("canonical: %v", err)
+	}
+	payload.Signature = signWithECDSA(t, privateKey, canonical)
+	if err := verifyCipherSignature(payload); err != nil {
+		t.Fatalf("expected valid room-bound signature: %v", err)
+	}
+
+	replayed := payload
+	replayed.RoomID = 99
+	if err := verifyCipherSignature(replayed); err == nil {
+		t.Fatalf("expected cross-room replay to fail signature verification")
+	}
+}

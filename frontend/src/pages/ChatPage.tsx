@@ -231,8 +231,6 @@ export function ChatPage({
 
   return (
     <main className="chat-shell">
-      <div className="stage-glow stage-left" />
-      <div className="stage-glow stage-right" />
       <button
         aria-label="关闭侧边栏"
         className={sidebarOpen ? 'drawer-backdrop open' : 'drawer-backdrop'}
@@ -318,7 +316,7 @@ export function ChatPage({
             + 新建房间
           </button>
           <button className="ghost-btn room-action-btn" onClick={() => openRoomModal('join')} type="button">
-            + 邀请加入
+            + 加入房间
           </button>
           <button className="ghost-btn room-action-btn" onClick={openDeviceModal} type="button">
             设备管理

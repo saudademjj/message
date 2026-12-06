@@ -117,6 +117,33 @@ func (a *App) rotateRefreshToken(ctx context.Context, presentedToken string) (Au
 		return AuthContext{}, "", err
 	}
 	if revokedAt.Valid {
+		// Refresh token reuse detection: a previously rotated/revoked token was
+		// presented again, indicating possible token theft. Revoke all active
+		// refresh tokens for this device and bump its session version so both
+		// access tokens and live WebSockets are invalidated immediately.
+		if normalizeDeviceID(deviceID) != "" {
+			_, _ = tx.ExecContext(
+				ctx,
+				`UPDATE auth_refresh_tokens
+				    SET revoked_at = $3, last_used_at = $3
+				  WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL`,
+				userID,
+				deviceID,
+				now,
+			)
+			_, _ = tx.ExecContext(
+				ctx,
+				`UPDATE user_devices
+				    SET session_version = session_version + 1
+				  WHERE user_id = $1 AND device_id = $2`,
+				userID,
+				deviceID,
+			)
+			_ = tx.Commit()
+			if a.hub != nil {
+				a.hub.KickUserDevice(userID, deviceID, 4001, "refresh token reuse detected")
+			}
+		}
 		return AuthContext{}, "", errRefreshTokenInvalid
 	}
 	if normalizeDeviceID(deviceID) == "" || tokenDeviceSessionVersion <= 0 {
@@ -131,6 +158,7 @@ func (a *App) rotateRefreshToken(ctx context.Context, presentedToken string) (Au
 			tokenID,
 			now,
 		)
+		_ = tx.Commit()
 		return AuthContext{}, "", errRefreshTokenExpired
 	}
 
@@ -163,18 +191,19 @@ func (a *App) rotateRefreshToken(ctx context.Context, presentedToken string) (Au
 	}
 
 	var deviceName string
+	var deviceTrustStatus string
 	var currentDeviceSessionVersion int
 	var lastSeenAt time.Time
 	var deviceRevokedAt sql.NullTime
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT device_name, session_version, last_seen_at, revoked_at
+		`SELECT device_name, trust_status, session_version, last_seen_at, revoked_at
 		   FROM user_devices
 		  WHERE user_id = $1 AND device_id = $2
 		  FOR UPDATE`,
 		userID,
 		deviceID,
-	).Scan(&deviceName, &currentDeviceSessionVersion, &lastSeenAt, &deviceRevokedAt)
+	).Scan(&deviceName, &deviceTrustStatus, &currentDeviceSessionVersion, &lastSeenAt, &deviceRevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuthContext{}, "", errRefreshTokenInvalid
 	}
@@ -227,6 +256,7 @@ func (a *App) rotateRefreshToken(ctx context.Context, presentedToken string) (Au
 		Role:                 role,
 		DeviceID:             deviceID,
 		DeviceName:           deviceName,
+		DeviceTrustStatus:    deviceTrustStatus,
 		DeviceSessionVersion: currentDeviceSessionVersion,
 		DeviceLastSeenAt:     now,
 		TokenExpiresAt:       now.Add(a.effectiveAccessTokenTTL()),

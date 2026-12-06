@@ -54,7 +54,7 @@ func (a *App) reissueAccessAndCSRFCookies(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return err
 	}
-	secure := isSecureRequest(r)
+	secure := isSecureRequest(r, a.trustProxyHeaders)
 	currentRefresh := refreshTokenFromRequest(r)
 	if currentRefresh != "" {
 		setSessionCookies(
@@ -105,6 +105,9 @@ func (a *App) reissueAccessAndCSRFCookies(w http.ResponseWriter, r *http.Request
 func (a *App) handleAccountProfile(w http.ResponseWriter, r *http.Request, auth AuthContext) {
 	if r.Method != http.MethodPatch {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 	if a.rejectAdminSelfService(w, auth) {
@@ -170,6 +173,9 @@ func (a *App) handleAccountProfile(w http.ResponseWriter, r *http.Request, auth 
 func (a *App) handleAccountPassword(w http.ResponseWriter, r *http.Request, auth AuthContext) {
 	if r.Method != http.MethodPost {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 	if a.rejectAdminSelfService(w, auth) {
@@ -258,6 +264,9 @@ func (a *App) handleAccountPassword(w http.ResponseWriter, r *http.Request, auth
 	if err := tx.Commit(); err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update password"})
 		return
+	}
+	if a.hub != nil {
+		a.hub.KickUserOtherDevices(auth.UserID, auth.DeviceID, 4004, "password changed")
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})

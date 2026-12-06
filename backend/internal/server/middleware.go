@@ -23,7 +23,7 @@ func (a *App) withSecurityHeaders(next http.Handler) http.Handler {
 		headers.Set("X-Frame-Options", "DENY")
 		headers.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		headers.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		if isSecureRequest(r) {
+		if isSecureRequest(r, a.trustProxyHeaders) {
 			headers.Set("Strict-Transport-Security", hstsHeaderValue)
 		}
 		next.ServeHTTP(w, r)
@@ -44,8 +44,8 @@ func (a *App) withCORS(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token, X-Device-Id, X-Device-Name")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -127,6 +127,7 @@ func (a *App) withAuth(next func(http.ResponseWriter, *http.Request, AuthContext
 			Role:                 role,
 			DeviceID:             device.DeviceID,
 			DeviceName:           device.DeviceName,
+			DeviceTrustStatus:    device.TrustStatus,
 			DeviceSessionVersion: device.SessionVersion,
 			DeviceLastSeenAt:     device.LastSeenAt,
 			TokenExpiresAt:       claims.ExpiresAt.Time,
@@ -134,8 +135,22 @@ func (a *App) withAuth(next func(http.ResponseWriter, *http.Request, AuthContext
 	}
 }
 
+func (a *App) requireApprovedDevice(w http.ResponseWriter, auth AuthContext) bool {
+	if strings.EqualFold(strings.TrimSpace(auth.DeviceTrustStatus), "pending") {
+		respondJSON(w, http.StatusForbidden, map[string]any{
+			"error": "device approval required",
+			"code":  "device_approval_required",
+		})
+		return false
+	}
+	return true
+}
+
 func (a *App) withAdmin(next func(http.ResponseWriter, *http.Request, AuthContext)) func(http.ResponseWriter, *http.Request, AuthContext) {
 	return func(w http.ResponseWriter, r *http.Request, auth AuthContext) {
+		if !a.requireApprovedDevice(w, auth) {
+			return
+		}
 		if auth.Role != "admin" {
 			respondJSON(w, http.StatusForbidden, map[string]any{"error": "admin authorization required"})
 			return

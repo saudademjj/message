@@ -4,6 +4,7 @@ import {
   DR_RK_INFO,
   DR_ROOT_INFO,
   DR_SESSION_VERSION,
+  SELF_SESSION_SEED_VERSION,
   SIGNAL_INITIATOR_CHAIN_INFO,
   SIGNAL_RESPONDER_CHAIN_INFO,
   SIGNAL_X3DH_INFO,
@@ -217,7 +218,11 @@ export async function ensureSelfSession(
   identity: Identity,
 ): Promise<RatchetSessionRecord> {
   const existing = await readSession(userID, localDeviceID, userID, localDeviceID);
-  if (existing && existing.status === 'ready') {
+  if (
+    existing
+    && existing.status === 'ready'
+    && existing.selfSeedVersion === SELF_SESSION_SEED_VERSION
+  ) {
     if (
       signingKeyFingerprint(existing.peerIdentitySigningPublicKeyJwk)
       !== signingKeyFingerprint(identity.signingPublicKeyJwk)
@@ -229,25 +234,22 @@ export async function ensureSelfSession(
     return existing;
   }
 
-  // Derive the self-session seed deterministically from the identity material
-  // so that a lost session record (e.g. partial IDB corruption that cleared
-  // the session store but kept the identity store) can be rebuilt and old
-  // self-encrypted ciphertext can still be decrypted on this device.
-  //
-  // Note: this seed is not portable across devices because it is derived from
-  // both the device-local active key id and the identity public material; a
-  // peer device cannot derive the same seed (which is the desired property —
-  // self-sessions are explicitly device-local).
+  // Derive the self-session seed deterministically from the device's
+  // NON-EXTRACTABLE private identity key via self-ECDH: ECDH(d, Q = d*G).
+  // This preserves deterministic rebuildability if the session store is lost
+  // while keeping the seed strictly uncomputable by the server or any party
+  // holding only the public JWKs (under CDH on P-256).
   const selfDH = await generateRatchetKeyPair();
-  const selfSeedInput = new TextEncoder().encode(stableJSONStringify({
-    type: 'e2ee-chat-self-session-seed-v1',
+  const selfPrivateSecret = await deriveDH(identity.privateKey, identity.publicKeyJwk);
+  const selfContextInput = new TextEncoder().encode(stableJSONStringify({
+    type: 'e2ee-chat-self-session-seed-v2',
     userID: Math.floor(userID),
     deviceID: localDeviceID,
     identityPublicKeyJwk: identity.publicKeyJwk,
     signingPublicKeyJwk: identity.signingPublicKeyJwk,
   }));
-  const seedRaw = await crypto.subtle.digest('SHA-256', selfSeedInput);
-  const rootRaw = await hkdf(seedRaw, new Uint8Array(32).buffer, DR_ROOT_INFO, 32);
+  const contextSalt = await crypto.subtle.digest('SHA-256', selfContextInput);
+  const rootRaw = await hkdf(selfPrivateSecret, contextSalt, DR_ROOT_INFO, 32);
   const chainRaw = await hmacSha256(
     rootRaw,
     `${SIGNAL_INITIATOR_CHAIN_INFO}:self:${Math.floor(userID)}:${localDeviceID}`,
@@ -274,6 +276,7 @@ export async function ensureSelfSession(
     peerIdentitySigningPublicKeyJwk: identity.signingPublicKeyJwk,
     pendingPreKey: null,
     isSelfSession: true,
+    selfSeedVersion: SELF_SESSION_SEED_VERSION,
     updatedAt: new Date().toISOString(),
   };
   await writeSession(session);
@@ -405,7 +408,10 @@ export async function prepareSendWrappedKey(
   const payload = buildWrappedKeyHeader(session, wrapped);
   session.sendChainKey = nextChainKey;
   session.sendCount += 1;
-  if (session.pendingPreKey && session.sendCount >= 3) {
+  // Keep pendingPreKey attached until a reply arrives from the peer (cleared in
+  // deriveRatchetMessageKey), with a generous upper cap for unidirectional
+  // streams so headers don't attach forever.
+  if (session.pendingPreKey && session.sendCount >= 16) {
     session.pendingPreKey = null;
   }
   session.updatedAt = new Date().toISOString();
@@ -437,6 +443,7 @@ export async function deriveRatchetMessageKey(
 
   const skipped = consumeSkippedMessageKey(session, headerDH, messageNumber);
   if (skipped) {
+    session.pendingPreKey = null;
     session.updatedAt = new Date().toISOString();
     return skipped;
   }
@@ -448,6 +455,7 @@ export async function deriveRatchetMessageKey(
 
   await skipMessageKeys(session, messageNumber);
   const key = await nextReceiveMessageKey(session);
+  session.pendingPreKey = null;
   session.updatedAt = new Date().toISOString();
   return key;
 }
@@ -515,7 +523,13 @@ export async function bootstrapSessionFromPreKeyMessage(
   wrapped: WrappedKey,
 ): Promise<RatchetSessionRecord> {
   const header = wrapped.preKeyMessage;
-  if (!header || !header.identityKeyJwk || !header.ephemeralKeyJwk || !header.signedPreKeyId) {
+  if (
+    !header
+    || !header.identityKeyJwk
+    || !header.identitySigningPublicKeyJwk
+    || !header.ephemeralKeyJwk
+    || !header.signedPreKeyId
+  ) {
     throw new Error('missing signal prekey message header');
   }
   const master = await deriveX3DHMasterForResponder(
@@ -550,7 +564,7 @@ export async function bootstrapSessionFromPreKeyMessage(
     dhSendPublicJwk: localSignedPreKey.publicKeyJwk,
     dhRecvPublicJwk: header.ephemeralKeyJwk,
     peerIdentityPublicKeyJwk: header.identityKeyJwk,
-    peerIdentitySigningPublicKeyJwk: header.identitySigningPublicKeyJwk ?? identity.signingPublicKeyJwk,
+    peerIdentitySigningPublicKeyJwk: header.identitySigningPublicKeyJwk,
     pendingPreKey: null,
     isSelfSession: false,
     updatedAt: new Date().toISOString(),

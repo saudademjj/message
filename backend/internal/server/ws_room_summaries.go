@@ -31,19 +31,6 @@ func (a *App) handleRoomSummaryWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &SummaryClient{
-		app:        a,
-		conn:       conn,
-		send:       make(chan []byte, 64),
-		userID:     auth.UserID,
-		username:   auth.Username,
-		deviceID:   auth.DeviceID,
-		deviceName: auth.DeviceName,
-		sessionVer: auth.DeviceSessionVersion,
-		tokenExp:   auth.TokenExpiresAt,
-	}
-	a.hub.AddSummaryClient(client)
-
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	summaries, err := listRoomSummaries(ctx, a.db, auth.UserID, auth.DeviceID)
 	cancel()
@@ -55,15 +42,31 @@ func (a *App) handleRoomSummaryWS(w http.ResponseWriter, r *http.Request) {
 			time.Now().Add(time.Second),
 		)
 		_ = conn.Close()
-		a.hub.RemoveSummaryClient(client)
 		return
+	}
+
+	client := &SummaryClient{
+		app:        a,
+		conn:       conn,
+		send:       make(chan []byte, 64),
+		done:       make(chan struct{}),
+		userID:     auth.UserID,
+		username:   auth.Username,
+		deviceID:   auth.DeviceID,
+		deviceName: auth.DeviceName,
+		sessionVer: auth.DeviceSessionVersion,
+		tokenExp:   auth.TokenExpiresAt,
 	}
 	if payload, err := json.Marshal(map[string]any{
 		"type":  "room_summaries",
 		"rooms": summaries,
 	}); err == nil {
-		client.send <- payload
+		select {
+		case client.send <- payload:
+		default:
+		}
 	}
+	a.hub.AddSummaryClient(client)
 
 	go client.writePump()
 	client.readPump()
@@ -71,6 +74,7 @@ func (a *App) handleRoomSummaryWS(w http.ResponseWriter, r *http.Request) {
 
 func (c *SummaryClient) readPump() {
 	defer func() {
+		close(c.done)
 		c.app.hub.RemoveSummaryClient(c)
 		_ = c.conn.Close()
 	}()
@@ -91,11 +95,16 @@ func (c *SummaryClient) readPump() {
 func (c *SummaryClient) writePump() {
 	ticker := time.NewTicker(30 * time.Second)
 	authTicker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-	defer authTicker.Stop()
+	defer func() {
+		ticker.Stop()
+		authTicker.Stop()
+		_ = c.conn.Close()
+	}()
 
 	for {
 		select {
+		case <-c.done:
+			return
 		case payload, ok := <-c.send:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if !ok {

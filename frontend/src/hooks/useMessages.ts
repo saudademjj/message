@@ -9,6 +9,7 @@ import {
   type SetStateAction,
 } from 'react';
 import {
+  computeSafetyNumber,
   decryptPayloadWithContentKey,
   ensureRatchetSessionsForRecipients,
   encryptForRecipients,
@@ -28,6 +29,7 @@ import {
   parseQuotedMessage,
   toLocalDateParts,
 } from '../app/helpers';
+import type { ActionDialogRequester } from './useActionDialog';
 import { useTimelineItems } from './useTimelineItems';
 import { useChatStore } from '../stores/chatStore';
 import { loadCachedContentKeys, loadCachedPlaintexts, loadOutgoingContentKey, persistDecryptedPlaintext } from '../secureMessageStore';
@@ -48,6 +50,7 @@ import type {
   ProtocolErrorFrame,
   ReadReceiptFrame,
   Room,
+  SignalPreKeyBundleList,
   TypingStatusFrame,
   User,
   UserBundleChangedFrame,
@@ -61,6 +64,7 @@ const SIGNAL_BUNDLE_RETRY_MAX_MS = 30000;
 const RESYNC_SWEEP_INTERVAL_MS = 5000;
 const RESYNC_SWEEP_BATCH_SIZE = 50;
 const RESYNC_REQUEST_TIMEOUT_MS = 20000;
+const REFILL_FETCH_BATCH_SIZE = 4;
 
 type UseMessagesArgs = {
   api: ApiClient;
@@ -77,38 +81,14 @@ type UseMessagesArgs = {
   subscribeOpen: (listener: () => void) => () => void;
   handshakeTick: number;
   bumpHandshakeTick: () => void;
-  resolveSignalBundle: (targetUserID: number) => Promise<{
-    userId: number;
-    username?: string;
-    devices: Array<{
-      deviceId: string;
-      userId: number;
-      username?: string;
-      identityKeyJwk: JsonWebKey;
-      identitySigningPublicKeyJwk: JsonWebKey;
-      signedPreKey: {
-        keyId: number;
-        publicKeyJwk: JsonWebKey;
-        signature: string;
-        createdAt?: string;
-      };
-      oneTimePreKey?: {
-        keyId: number;
-        publicKeyJwk: JsonWebKey;
-        createdAt?: string;
-      };
-      updatedAt?: string;
-    }>;
-    activeDeviceCount: number;
-    readyDeviceCount: number;
-    missingDeviceCount: number;
-    updatedAt?: string;
-  }>;
+  resolveSignalBundle: (targetUserID: number) => Promise<SignalPreKeyBundleList>;
   reportError: (reason: unknown, fallback: string) => void;
   setInfo: Dispatch<SetStateAction<string>>;
   setError: Dispatch<SetStateAction<string>>;
   notificationPermission: NotificationPermission;
   onRoomSwitch?: () => void;
+  requestConfirm: ActionDialogRequester['requestConfirm'];
+  requestPrompt: ActionDialogRequester['requestPrompt'];
 };
 
 type UseMessagesResult = {
@@ -257,6 +237,8 @@ export function useMessages({
   notificationPermission,
   onRoomSwitch,
   subscribeOpen,
+  requestConfirm,
+  requestPrompt,
 }: UseMessagesArgs): UseMessagesResult {
   const storedMessages = useChatStore((state) => state.messages);
   const localDraftMessages = useChatStore((state) => state.localDraftMessages);
@@ -295,6 +277,10 @@ export function useMessages({
   const pendingResyncRecoveryRef = useRef<Map<string, DecryptRecoveryRequestFrame>>(new Map());
   const pendingResyncTimeoutRef = useRef<Map<string, number>>(new Map());
   const resyncSweepCursorRef = useRef(0);
+  // Tracks the wrapped-key signature last attempted by the sweep for each failed
+  // message, so we only re-run the (expensive) local decrypt when a NEW envelope
+  // actually arrived, instead of every 5s sweep cycle.
+  const sweepDecryptAttemptRef = useRef<Map<number, string>>(new Map());
   const historyBeforeIDRef = useRef<number | null>(null);
   const sentTypingRef = useRef(false);
   const remoteTypingTimersRef = useRef<Map<number, number>>(new Map());
@@ -304,9 +290,11 @@ export function useMessages({
   const readReceiptTimerRef = useRef<number | null>(null);
   const lastPublishedSignalBundleRef = useRef('');
   const activeRoomIDRef = useRef<number | null>(selectedRoomID);
+  const initialHistoryLoadedRoomRef = useRef<number | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
   const decryptQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const identityMismatchNotifiedRef = useRef(false);
 
+  const isDevicePending = auth?.device.trustStatus === 'pending';
   const identityBound = Boolean(
     auth
     && identity
@@ -341,23 +329,15 @@ export function useMessages({
       window.clearTimeout(timerID);
     }
     pendingResyncTimeoutRef.current.clear();
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
   }, []);
 
   useEffect(() => {
-    if (!auth || !identity || !identityBound) {
+    if (!auth || !identity || !identityBound || isDevicePending) {
       lastPublishedSignalBundleRef.current = '';
-      identityMismatchNotifiedRef.current = false;
       return;
     }
-    if (!identityBound) {
-      lastPublishedSignalBundleRef.current = '';
-      if (!identityMismatchNotifiedRef.current) {
-        setError('本地安全身份与当前会话不一致，请刷新页面或重新登录');
-        identityMismatchNotifiedRef.current = true;
-      }
-      return;
-    }
-    identityMismatchNotifiedRef.current = false;
     const bundle = {
       identityKeyJwk: identity.publicKeyJwk,
       identitySigningPublicKeyJwk: identity.signingPublicKeyJwk,
@@ -441,7 +421,7 @@ export function useMessages({
         window.clearTimeout(retryTimer);
       }
     };
-  }, [api, auth, identity, identityBound, reportError, setError]);
+  }, [api, auth, identity, identityBound, isDevicePending, handshakeTick, reportError]);
 
   useEffect(() => {
     if (!auth || !identity || !identityBound) {
@@ -449,7 +429,7 @@ export function useMessages({
       return;
     }
     const peerTargets = Object.values(peers)
-      .filter((peer) => peer.userId > 0 && peer.userId !== auth.user.id && peer.deviceId.trim());
+      .filter((peer) => peer.userId > 0 && peer.userId !== auth.user.id && peer.deviceId.trim() && peer.publicKeyJwk);
     if (peerTargets.length === 0) {
       setPeerSafetyNumbers({});
       return;
@@ -457,10 +437,13 @@ export function useMessages({
     let cancelled = false;
     Promise.allSettled(
       peerTargets.map(async (peer) => {
-        const snapshot = await api.fetchSignalSafetyNumber(peer.userId, peer.deviceId);
-        const deviceSafetyNumber = snapshot.devices?.find((device) => device.deviceId === peer.deviceId)?.safetyNumber
-          ?? snapshot.safetyNumber;
-        return [buildRecipientAddress(peer.userId, peer.deviceId), deviceSafetyNumber] as const;
+        const safetyNumber = await computeSafetyNumber(
+          auth.user.id,
+          identity.publicKeyJwk,
+          peer.userId,
+          peer.publicKeyJwk,
+        );
+        return [buildRecipientAddress(peer.userId, peer.deviceId), safetyNumber] as const;
       }),
     ).then((results) => {
       if (cancelled) {
@@ -482,7 +465,7 @@ export function useMessages({
     return () => {
       cancelled = true;
     };
-  }, [api, auth, identity, identityBound, peers]);
+  }, [auth, identity, identityBound, peers]);
 
   const registerReadReceiptUpTo = useCallback((fromUserID: number, upToMessageID: number) => {
     if (!auth || fromUserID <= 0 || upToMessageID <= 0) {
@@ -572,6 +555,7 @@ export function useMessages({
   const clearPendingRecoveryRequest = useCallback((
     messageID: number,
     senderUserID: number,
+    senderDeviceID = '',
   ) => {
     if (!auth || !selectedRoomID || messageID <= 0 || senderUserID <= 0) {
       return;
@@ -588,7 +572,14 @@ export function useMessages({
       }
       pendingResyncTimeoutRef.current.delete(key);
     }
-    clearResyncRequest(auth.user.id, selectedRoomID, senderUserID, messageID);
+    // Clear the cooldown/backoff for this message so a recovered message does
+    // not keep a stale backoff entry. Clear both the specific sender device and
+    // the wildcard variant (used when the sender device id was unknown).
+    const normalizedDeviceID = senderDeviceID.trim();
+    clearResyncRequest(auth.user.id, selectedRoomID, senderUserID, normalizedDeviceID, messageID);
+    if (normalizedDeviceID) {
+      clearResyncRequest(auth.user.id, selectedRoomID, senderUserID, '', messageID);
+    }
   }, [auth, selectedRoomID]);
 
   const queueDecryptRecoveryRequest = useCallback((
@@ -629,7 +620,7 @@ export function useMessages({
     if (pendingResyncRecoveryRef.current.has(requestKey)) {
       return 'pending';
     }
-    if (shouldCooldownResyncRequest(auth.user.id, selectedRoomID, senderUserID, messageID)) {
+    if (shouldCooldownResyncRequest(auth.user.id, selectedRoomID, senderUserID, normalizedSenderDeviceID, messageID)) {
       return 'cooldown';
     }
 
@@ -655,15 +646,18 @@ export function useMessages({
       return 'disconnected';
     }
 
-    rememberResyncRequest(auth.user.id, selectedRoomID, senderUserID, messageID);
+    rememberResyncRequest(auth.user.id, selectedRoomID, senderUserID, normalizedSenderDeviceID, messageID);
     const existingTimer = pendingResyncTimeoutRef.current.get(requestKey);
     if (typeof existingTimer === 'number') {
       window.clearTimeout(existingTimer);
     }
     const timeoutID = window.setTimeout(() => {
+      // Only drop the in-flight guard so the next sweep may retry. Do NOT clear
+      // the cooldown here: clearing it defeated the backoff and let the sweep
+      // hammer the same message every cycle. The cooldown/backoff in
+      // resyncRecoveryStore now governs retry cadence.
       pendingResyncRecoveryRef.current.delete(requestKey);
       pendingResyncTimeoutRef.current.delete(requestKey);
-      clearResyncRequest(auth.user.id, selectedRoomID, senderUserID, messageID);
     }, RESYNC_REQUEST_TIMEOUT_MS);
     pendingResyncTimeoutRef.current.set(requestKey, timeoutID);
     return 'sent';
@@ -785,7 +779,11 @@ export function useMessages({
       return;
     }
     setRooms((previous) => previous.map((room) => {
-      if (room.id !== selectedRoomID) {
+      if (
+        room.id !== selectedRoomID
+        || room.lastMessageId === null
+        || room.lastMessageId > normalizedLastReadMessageID
+      ) {
         return room;
       }
       return {
@@ -930,6 +928,7 @@ export function useMessages({
           message.senderId,
           senderDeviceID,
           identity,
+          message.roomId,
         );
         try {
           await persistDecryptedPlaintext(auth.user.id, message, plaintext, rawContentKey);
@@ -1041,7 +1040,10 @@ export function useMessages({
       }
       if (resolved.decryptState === 'ok') {
         if (auth && resolved.senderId !== auth.user.id) {
-          clearPendingRecoveryRequest(resolved.id, resolved.senderId);
+          const okSenderDeviceID = typeof resolved.payload?.senderDeviceId === 'string'
+            ? resolved.payload.senderDeviceId.trim()
+            : '';
+          clearPendingRecoveryRequest(resolved.id, resolved.senderId, okSenderDeviceID);
         }
         queueDecryptAck(resolved);
         if (auth && resolved.senderId !== auth.user.id && stickToBottomRef.current) {
@@ -1223,6 +1225,7 @@ export function useMessages({
         auth.device.deviceId,
         identity,
         recoveryRecipients,
+        { roomID: request.roomId || selectedRoomID || undefined },
       );
       const missingRecipients = recoveryRecipients
         .map((recipient) => buildRecipientAddress(recipient.userID, recipient.deviceID))
@@ -1283,29 +1286,38 @@ export function useMessages({
         return false;
       }
 
-      let originals = messagesRef.current.filter(
+      let originals: ChatMessage[] = messagesRef.current.filter(
         (item) =>
           requestedIDs.includes(item.id)
           && item.roomId === selectedRoomID
           && item.senderId === auth.user.id,
-      ) as ChatMessage[];
-      const missingLocalIDs = requestedIDs.filter((messageID) => !originals.some((item) => item.id === messageID));
+      );
+      const missingLocalIDs: number[] = requestedIDs.filter((messageID) => !originals.some((item) => item.id === messageID));
       if (missingLocalIDs.length > 0) {
         try {
-          const fetched = await Promise.all(missingLocalIDs.map((messageID) =>
-            api.fetchMessages(selectedRoomID, {
-              limit: 1,
-              beforeMessageID: messageID + 1,
-            }),
-          ));
-          const fetchedMessages = fetched
-            .flatMap((response) => response.messages)
-            .filter(
-              (message) =>
-                requestedIDs.includes(message.id)
-                && message.roomId === selectedRoomID
-                && message.senderId === auth.user.id,
+          const fetchedMessages: ChatMessage[] = [];
+          for (let offset = 0; offset < missingLocalIDs.length; offset += REFILL_FETCH_BATCH_SIZE) {
+            const batch = missingLocalIDs.slice(offset, offset + REFILL_FETCH_BATCH_SIZE);
+            const batchResults: Array<{ messages: ChatMessage[] }> = await Promise.all(
+              batch.map((messageID): Promise<{ messages: ChatMessage[] }> =>
+                api.fetchMessages(selectedRoomID, {
+                  limit: 1,
+                  beforeMessageID: messageID + 1,
+                }),
+              ),
             );
+            for (const response of batchResults) {
+              for (const message of response.messages) {
+                if (
+                  requestedIDs.includes(message.id)
+                  && message.roomId === selectedRoomID
+                  && message.senderId === auth.user.id
+                ) {
+                  fetchedMessages.push(message);
+                }
+              }
+            }
+          }
           originals = [...originals, ...fetchedMessages];
         } catch {
           // Keep going with the messages and keys that are already local.
@@ -1371,6 +1383,9 @@ export function useMessages({
     if (onRoomSwitch) {
       onRoomSwitch();
     }
+    initialHistoryLoadedRoomRef.current = null;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
     setMessages([]);
     setIsRoomSwitching(Boolean(selectedRoomID));
     loadingMoreRef.current = false;
@@ -1407,6 +1422,7 @@ export function useMessages({
     }
     pendingResyncTimeoutRef.current.clear();
     resyncSweepCursorRef.current = 0;
+    sweepDecryptAttemptRef.current.clear();
     for (const timerID of remoteTypingTimersRef.current.values()) {
       window.clearTimeout(timerID);
     }
@@ -1465,7 +1481,7 @@ export function useMessages({
   }, [auth, lastReadMessageID, messages]);
 
   useEffect(() => {
-    if (!auth || !identity || !identityBound || !selectedRoomID) {
+    if (!auth || !identity || !identityBound || !selectedRoomID || isDevicePending) {
       setMessages([]);
       setIsRoomSwitching(false);
       return;
@@ -1503,6 +1519,7 @@ export function useMessages({
           : serverMessages.length >= MESSAGE_PAGE_SIZE;
         setHasMoreHistory(nextHasMore);
         historyBeforeIDRef.current = decrypted[0]?.id ?? null;
+        initialHistoryLoadedRoomRef.current = selectedRoomID;
         stickToBottomRef.current = true;
 
         setMessages((previous) => mergeMessagesByID(previous, decrypted));
@@ -1530,10 +1547,10 @@ export function useMessages({
       cancelled = true;
       controller.abort();
     };
-  }, [api, auth, identity, identityBound, selectedRoomID, decryptMessagesSequentially, queueDecryptAck, reportError, setMessages]);
+  }, [api, auth, identity, identityBound, isDevicePending, selectedRoomID, decryptMessagesSequentially, queueDecryptAck, reportError, setMessages]);
 
   useEffect(() => {
-    if (!auth || !identity || !identityBound || !selectedRoomID) {
+    if (!auth || !identity || !identityBound || !selectedRoomID || isDevicePending) {
       disconnect('switch room');
       setPeers({});
       return;
@@ -1544,7 +1561,7 @@ export function useMessages({
     return () => {
       disconnect('switch room');
     };
-  }, [auth, identity, identityBound, selectedRoomID, connect, disconnect, setPeers]);
+  }, [auth, identity, identityBound, isDevicePending, selectedRoomID, connect, disconnect, setPeers]);
 
   useEffect(() => {
     if (!wsConnected || !auth || !identity || !identityBound || !selectedRoomID) {
@@ -1822,7 +1839,8 @@ export function useMessages({
         if (recovery.messageId <= 0 || recovery.fromUserId <= 0 || !recovery.payload) {
           return;
         }
-        clearPendingRecoveryRequest(recovery.messageId, recovery.fromUserId);
+        const recoveryFromDeviceID = typeof recovery.fromDeviceId === 'string' ? recovery.fromDeviceId.trim() : '';
+        clearPendingRecoveryRequest(recovery.messageId, recovery.fromUserId, recoveryFromDeviceID);
         const existing = messagesRef.current.find((item) => item.id === recovery.messageId);
         if (!existing || existing.senderId !== recovery.fromUserId) {
           return;
@@ -1838,10 +1856,33 @@ export function useMessages({
           payload: recovery.payload,
         };
         upsertIncomingMessage(repairedMessage);
-        // Let decryptPayload's existing prekey-bootstrap fallback handle the
-        // session establishment. Eagerly resetting can cause oscillation when
-        // the peer issues redundant recovery payloads.
+        // The recovery payload from the sender is a fresh X3DH prekey message
+        // (the sender rebuilds a clean initiator session before re-encrypting).
+        // Reset our stale session to this sender device so the responder
+        // bootstrap establishes a matching clean session deterministically,
+        // instead of relying on the decrypt throw/catch fallback. We only reset
+        // when the payload actually carries a prekey message for our device, so
+        // redundant recovery payloads cannot cause oscillation.
+        const selfRecoveryAddress = buildRecipientAddress(auth.user.id, auth.device.deviceId);
+        const recoveryWrappedKey = recovery.payload.wrappedKeys?.[selfRecoveryAddress];
+        const recoveryHasPreKey = Boolean(recoveryWrappedKey?.preKeyMessage);
+        // Allow the sweep to re-attempt local decrypt for this message.
+        sweepDecryptAttemptRef.current.delete(recovery.messageId);
         void enqueueDecryptTask(async () => {
+          const isOwnSelfDevice = recovery.fromUserId === auth.user.id
+            && recoveryFromDeviceID === auth.device.deviceId;
+          if (recoveryHasPreKey && recoveryFromDeviceID && !isOwnSelfDevice) {
+            try {
+              await resetRatchetSession(
+                auth.user.id,
+                auth.device.deviceId,
+                recovery.fromUserId,
+                recoveryFromDeviceID,
+              );
+            } catch {
+              // If reset fails, decrypt's bootstrap fallback still applies.
+            }
+          }
           await decryptAndUpdate(repairedMessage);
         });
         setInfo(`已收到消息 #${recovery.messageId} 的解密恢复数据`);
@@ -1897,18 +1938,16 @@ export function useMessages({
           ).then(() => {
             bumpHandshakeTick();
             setInfo(`已向 ${request.fromUsername} 发起密钥重同步`);
-            void sendDecryptRecoveryPayload(request)
-              .then((sent) => {
-                if (sent) {
-                  pendingResyncRecoveryRef.current.delete(requestKey);
-                }
-              })
-              .catch((reason: unknown) => {
-                reportError(reason, '处理密钥重同步请求失败');
-              });
+            return sendDecryptRecoveryPayload(request);
           }).catch((reason: unknown) => {
-            pendingResyncRecoveryRef.current.delete(requestKey);
             reportError(reason, '处理密钥重同步请求失败');
+          }).finally(() => {
+            // Always release the responder-side guard, whether the payload was
+            // sent, failed, or the local plaintext was unavailable. Leaving it
+            // set permanently muted all future recovery requests for this
+            // message from this peer. The requester applies its own backoff, so
+            // releasing here cannot cause a storm.
+            pendingResyncRecoveryRef.current.delete(requestKey);
           });
         }
       }
@@ -1954,6 +1993,9 @@ export function useMessages({
           reportError(reason, '重连同步成员已读状态失败');
         });
 
+      if (initialHistoryLoadedRoomRef.current !== requestedRoomID) {
+        return;
+      }
       const latestKnownID = findLatestServerMessageID(messagesRef.current);
       fetchMissingMessagesAfterCursor(
         (afterMessageID) => api.fetchMessages(selectedRoomID, {
@@ -2004,7 +2046,7 @@ export function useMessages({
   }, [wsConnected, handshakeTick, flushDecryptAckQueue]);
 
   const runResyncSweep = useCallback(() => {
-    if (!auth || !identity || !identityBound || !selectedRoomID) {
+    if (!auth || !identity || !identityBound || !selectedRoomID || isDevicePending) {
       return;
     }
     const failedMessages = messagesRef.current.filter(
@@ -2019,16 +2061,22 @@ export function useMessages({
 
     const batchSize = Math.min(RESYNC_SWEEP_BATCH_SIZE, failedMessages.length);
     const startIndex = resyncSweepCursorRef.current % failedMessages.length;
+    const selfAddress = buildRecipientAddress(auth.user.id, auth.device.deviceId);
     for (let offset = 0; offset < batchSize; offset += 1) {
       const index = (startIndex + offset) % failedMessages.length;
       const message = failedMessages[index];
-      const hasWrappedKey = message.payload?.wrappedKeys?.[
-        buildRecipientAddress(auth.user.id, auth.device.deviceId)
-      ];
-      if (hasWrappedKey) {
-        void enqueueDecryptTask(async () => {
-          await decryptAndUpdate(message);
-        });
+      const wrappedKey = message.payload?.wrappedKeys?.[selfAddress];
+      if (wrappedKey) {
+        // Only re-attempt local decrypt when the envelope changed since the last
+        // sweep attempt (a fresh wrapped key arrived). Avoids burning CPU
+        // re-deriving the same doomed ratchet key every 5s.
+        const wrappedKeySignature = JSON.stringify(wrappedKey);
+        if (sweepDecryptAttemptRef.current.get(message.id) !== wrappedKeySignature) {
+          sweepDecryptAttemptRef.current.set(message.id, wrappedKeySignature);
+          void enqueueDecryptTask(async () => {
+            await decryptAndUpdate(message);
+          });
+        }
       }
       const messageSenderDeviceID = typeof message.payload?.senderDeviceId === 'string'
         ? message.payload.senderDeviceId.trim()
@@ -2036,6 +2084,9 @@ export function useMessages({
       const isOwnSelfDeviceMessage = message.senderId === auth.user.id
         && (!messageSenderDeviceID || messageSenderDeviceID === auth.device.deviceId);
       if (!isOwnSelfDeviceMessage) {
+        // The recovery request is governed by the cooldown/backoff in
+        // resyncRecoveryStore, so calling this every sweep is safe and will not
+        // storm the sender.
         requestDecryptRecoveryIfNeeded(message);
       }
     }
@@ -2044,6 +2095,7 @@ export function useMessages({
     auth,
     identity,
     identityBound,
+    isDevicePending,
     selectedRoomID,
     enqueueDecryptTask,
     decryptAndUpdate,
@@ -2051,7 +2103,7 @@ export function useMessages({
   ]);
 
   useEffect(() => {
-    if (!auth || !identity || !identityBound || !selectedRoomID) {
+    if (!auth || !identity || !identityBound || !selectedRoomID || isDevicePending) {
       return;
     }
     runResyncSweep();
@@ -2061,7 +2113,7 @@ export function useMessages({
     return () => {
       window.clearInterval(timerID);
     };
-  }, [auth, identity, identityBound, selectedRoomID, handshakeTick, runResyncSweep]);
+  }, [auth, identity, identityBound, isDevicePending, selectedRoomID, handshakeTick, runResyncSweep]);
 
   useLayoutEffect(() => {
     const list = messageListRef.current;
@@ -2131,13 +2183,18 @@ export function useMessages({
   }, [auth]);
 
   const handleLoadMoreHistory = useCallback(() => {
-    if (!auth || !identity || !identityBound || !selectedRoomID || !hasMoreHistory || historyLoading || loadingMoreRef.current) {
+    if (!auth || !identity || !identityBound || !selectedRoomID || isDevicePending || !hasMoreHistory || historyLoading || loadingMoreRef.current) {
       return;
     }
     const beforeMessageID = historyBeforeIDRef.current ?? messagesRef.current[0]?.id ?? null;
     if (!beforeMessageID || beforeMessageID <= 0) {
       return;
     }
+    const requestedRoomID = selectedRoomID;
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+
     const list = messageListRef.current;
     const previousScrollTop = list?.scrollTop ?? 0;
     const previousScrollHeight = list?.scrollHeight ?? 0;
@@ -2146,10 +2203,17 @@ export function useMessages({
     scrollRestoreRef.current = { scrollTop: previousScrollTop, scrollHeight: previousScrollHeight };
     setHistoryLoading(true);
 
-    api.fetchMessages(selectedRoomID, {
-      limit: MESSAGE_PAGE_SIZE,
-      beforeMessageID,
-    }).then(async ({ messages: serverMessages, hasMore }) => {
+    api.fetchMessages(
+      requestedRoomID,
+      {
+        limit: MESSAGE_PAGE_SIZE,
+        beforeMessageID,
+      },
+      { signal: controller.signal },
+    ).then(async ({ messages: serverMessages, hasMore }) => {
+      if (controller.signal.aborted || activeRoomIDRef.current !== requestedRoomID) {
+        return;
+      }
       const sorted = [...serverMessages].sort((a, b) => a.id - b.id);
       let cachedPlaintexts = new Map<number, string>();
       try {
@@ -2158,6 +2222,9 @@ export function useMessages({
         cachedPlaintexts = new Map<number, string>();
       }
       const decrypted = await decryptMessagesSequentially(sorted, cachedPlaintexts);
+      if (controller.signal.aborted || activeRoomIDRef.current !== requestedRoomID) {
+        return;
+      }
 
       setMessages((previous) => {
         if (decrypted.length === 0) {
@@ -2177,16 +2244,26 @@ export function useMessages({
         : serverMessages.length >= MESSAGE_PAGE_SIZE;
       setHasMoreHistory(nextHasMore);
       window.requestAnimationFrame(() => {
+        if (activeRoomIDRef.current !== requestedRoomID) {
+          return;
+        }
         loadingMoreRef.current = false;
         setHistoryLoading(false);
       });
     }).catch((reason: unknown) => {
+      if (controller.signal.aborted || activeRoomIDRef.current !== requestedRoomID) {
+        return;
+      }
       reportError(reason, '加载更早历史消息失败');
       preserveScrollRef.current = false;
       loadingMoreRef.current = false;
       setHistoryLoading(false);
+    }).finally(() => {
+      if (loadMoreAbortRef.current === controller) {
+        loadMoreAbortRef.current = null;
+      }
     });
-  }, [api, auth, identity, identityBound, selectedRoomID, hasMoreHistory, historyLoading, decryptMessagesSequentially, reportError, setMessages]);
+  }, [api, auth, identity, identityBound, isDevicePending, selectedRoomID, hasMoreHistory, historyLoading, decryptMessagesSequentially, reportError, setMessages]);
 
   const handleMessageListScroll = useCallback(() => {
     const list = messageListRef.current;
@@ -2327,7 +2404,13 @@ export function useMessages({
     if (!auth || !identity || !identityBound || !selectedRoomID || message.senderId !== auth.user.id || message.revokedAt) {
       return;
     }
-    const edited = window.prompt('编辑消息', message.plaintext);
+    const edited = await requestPrompt({
+      title: '编辑消息',
+      defaultValue: message.plaintext,
+      placeholder: '输入新的消息内容',
+      confirmLabel: '保存修改',
+      multiline: true,
+    });
     if (edited === null) {
       return;
     }
@@ -2368,6 +2451,7 @@ export function useMessages({
         auth.device.deviceId,
         identity,
         sessionStatus.readyRecipients,
+        { roomID: selectedRoomID },
       );
       const missingRecipients = sessionStatus.readyRecipients
         .map((recipient) => buildRecipientAddress(recipient.userID, recipient.deviceID))
@@ -2388,27 +2472,34 @@ export function useMessages({
     } catch (reason: unknown) {
       reportError(reason, '编辑消息失败');
     }
-  }, [auth, identity, identityBound, selectedRoomID, roomMembers, resolveSignalBundle, sendJSON, reportError, setError, setInfo]);
+  }, [auth, identity, identityBound, selectedRoomID, roomMembers, resolveSignalBundle, sendJSON, reportError, requestPrompt, setError, setInfo]);
 
   const handleRevokeMessage = useCallback((messageID: number) => {
     if (!auth || !selectedRoomID || messageID <= 0) {
       return;
     }
-    const confirmed = window.confirm(`确认撤回消息 #${messageID}？`);
-    if (!confirmed) {
-      return;
-    }
-    const sent = sendJSON({
-      type: 'message_update',
-      mode: 'revoke',
-      messageId: messageID,
-    });
-    if (!sent) {
-      setError('当前处于离线状态，无法撤回消息');
-      return;
-    }
-    setInfo(`已请求撤回消息 #${messageID}`);
-  }, [auth, selectedRoomID, sendJSON, setError, setInfo]);
+    void (async () => {
+      const confirmed = await requestConfirm({
+        title: '撤回消息',
+        message: `确认撤回消息 #${messageID}？`,
+        confirmLabel: '确认撤回',
+        danger: true,
+      });
+      if (!confirmed) {
+        return;
+      }
+      const sent = sendJSON({
+        type: 'message_update',
+        mode: 'revoke',
+        messageId: messageID,
+      });
+      if (!sent) {
+        setError('当前处于离线状态，无法撤回消息');
+        return;
+      }
+      setInfo(`已请求撤回消息 #${messageID}`);
+    })();
+  }, [auth, requestConfirm, selectedRoomID, sendJSON, setError, setInfo]);
 
   const handleRequestDecryptRecovery = useCallback((
     messageID: number,

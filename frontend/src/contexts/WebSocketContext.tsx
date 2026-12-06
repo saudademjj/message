@@ -41,7 +41,7 @@ const WS_AUTH_PROBE_TIMEOUT_MS = 8000;
 const WS_RECONNECT_JITTER_MIN = 0.8;
 const WS_RECONNECT_JITTER_MAX = 1.2;
 
-function toWSBaseURL(httpBase: string): string {
+export function toWSBaseURL(httpBase: string): string {
   const trimmed = httpBase.replace(/\/$/, '');
   if (trimmed.startsWith('https://')) {
     return `wss://${trimmed.slice('https://'.length)}`;
@@ -52,7 +52,7 @@ function toWSBaseURL(httpBase: string): string {
   return trimmed;
 }
 
-function isBrowserOnline(): boolean {
+export function isBrowserOnline(): boolean {
   if (typeof navigator === 'undefined') {
     return true;
   }

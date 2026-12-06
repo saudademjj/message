@@ -76,12 +76,34 @@ func (a *App) handleApproveDevice(w http.ResponseWriter, r *http.Request, auth A
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
-	if deviceID == auth.DeviceID {
-		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "current device is already active"})
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
+
+	// Self-approval is allowed ONLY as a single-device recovery path: when the
+	// account has no other approved device, the current (pending) device may
+	// approve itself. This breaks the historical deadlock where a lone pending
+	// device could never be approved (self-approval was forbidden and there was
+	// no other approved device to act as approver). When another approved device
+	// exists, the normal cross-device approval rules apply.
+	if deviceID == auth.DeviceID {
+		device, err := a.approveUserDeviceIfOnlyDevice(ctx, auth.UserID, deviceID)
+		if err != nil {
+			if errors.Is(err, errOtherApprovedDevicesExist) {
+				respondJSON(w, http.StatusBadRequest, map[string]any{"error": "current device must be approved from another approved device"})
+				return
+			}
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errInvalidIdentity) {
+				respondJSON(w, http.StatusNotFound, map[string]any{"error": "device not found"})
+				return
+			}
+			respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to approve device"})
+			return
+		}
+		a.spawnBackground(func() { a.publishUserBundleChanged(auth.UserID, deviceID, "") })
+		respondJSON(w, http.StatusOK, map[string]any{"device": toDeviceSnapshot(device, auth.DeviceID)})
+		return
+	}
+
 	approver, err := a.loadActiveDevice(ctx, auth.UserID, auth.DeviceID)
 	if err != nil || approver.TrustStatus != "approved" {
 		respondJSON(w, http.StatusForbidden, map[string]any{"error": "only an approved existing device can approve a new device"})
@@ -96,13 +118,16 @@ func (a *App) handleApproveDevice(w http.ResponseWriter, r *http.Request, auth A
 		respondJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to approve device"})
 		return
 	}
-	go a.publishUserBundleChanged(auth.UserID, deviceID, "")
+	a.spawnBackground(func() { a.publishUserBundleChanged(auth.UserID, deviceID, "") })
 	respondJSON(w, http.StatusOK, map[string]any{"device": toDeviceSnapshot(device, auth.DeviceID)})
 }
 
 func (a *App) handleDeviceEnvelopeRefill(w http.ResponseWriter, r *http.Request, auth AuthContext, deviceID string) {
 	if r.Method != http.MethodPost {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 	var req struct {
@@ -147,6 +172,9 @@ func (a *App) handleDeviceEnvelopeRefill(w http.ResponseWriter, r *http.Request,
 func (a *App) handleDeviceEnvelopeRefillCommit(w http.ResponseWriter, r *http.Request, auth AuthContext, deviceID string) {
 	if r.Method != http.MethodPut {
 		respondJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if !a.requireApprovedDevice(w, auth) {
 		return
 	}
 	var req struct {
@@ -202,6 +230,9 @@ func (a *App) handleDeviceEnvelopeRefillCommit(w http.ResponseWriter, r *http.Re
 }
 
 func (a *App) handleRenameDevice(w http.ResponseWriter, r *http.Request, auth AuthContext, deviceID string) {
+	if deviceID != auth.DeviceID && !a.requireApprovedDevice(w, auth) {
+		return
+	}
 	var req struct {
 		DeviceName string `json:"deviceName"`
 		Name       string `json:"name"`
@@ -218,6 +249,13 @@ func (a *App) handleRenameDevice(w http.ResponseWriter, r *http.Request, auth Au
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+	if deviceID != auth.DeviceID {
+		caller, callerErr := a.loadActiveDevice(ctx, auth.UserID, auth.DeviceID)
+		if callerErr != nil || caller.TrustStatus != "approved" {
+			respondJSON(w, http.StatusForbidden, map[string]any{"error": "only an approved device can rename another device"})
+			return
+		}
+	}
 	device, err := a.renameUserDevice(ctx, auth.UserID, deviceID, nextName)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errInvalidIdentity) {
@@ -231,8 +269,26 @@ func (a *App) handleRenameDevice(w http.ResponseWriter, r *http.Request, auth Au
 }
 
 func (a *App) handleRevokeDevice(w http.ResponseWriter, r *http.Request, auth AuthContext, deviceID string) {
+	// A pending device may only revoke ITSELF — never another device. Otherwise
+	// an attacker with a new pending device could revoke all approved devices
+	// and then self-approve via single-device recovery.
+	if deviceID != auth.DeviceID && !a.requireApprovedDevice(w, auth) {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
+
+	if deviceID != auth.DeviceID {
+		caller, callerErr := a.loadActiveDevice(ctx, auth.UserID, auth.DeviceID)
+		if callerErr != nil || caller.TrustStatus != "approved" {
+			respondJSON(w, http.StatusForbidden, map[string]any{
+				"error": "only an approved device can revoke another device",
+				"code":  "device_approval_required",
+			})
+			return
+		}
+	}
 
 	device, err := a.revokeUserDevice(ctx, auth.UserID, deviceID)
 	if err != nil {
@@ -249,10 +305,12 @@ func (a *App) handleRevokeDevice(w http.ResponseWriter, r *http.Request, auth Au
 	}
 
 	wasCurrent := device.DeviceID == auth.DeviceID
-	go a.publishUserBundleChanged(auth.UserID, deviceID, "")
-	a.hub.KickUserDevice(auth.UserID, deviceID, 4004, "device revoked")
+	a.spawnBackground(func() { a.publishUserBundleChanged(auth.UserID, deviceID, "") })
+	if a.hub != nil {
+		a.hub.KickUserDevice(auth.UserID, deviceID, 4004, "device revoked")
+	}
 	if wasCurrent {
-		clearSessionCookies(w, isSecureRequest(r))
+		clearSessionCookies(w, isSecureRequest(r, a.trustProxyHeaders))
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"revoked":      true,

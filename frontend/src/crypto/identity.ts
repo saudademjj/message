@@ -307,6 +307,8 @@ export async function replenishOneTimePreKeysIfNeeded(
 ): Promise<{ identity: Identity; replenished: boolean }> {
   requireCryptoSupport();
   const safeDeviceID = deviceID.trim();
+  const before = await readIdentityRecord(userID);
+  const previousCount = before ? before.oneTimePreKeys.length : 0;
   const { record } = await ensureIdentityRecord(
     userID,
     safeDeviceID || null,
@@ -314,19 +316,13 @@ export async function replenishOneTimePreKeysIfNeeded(
     toSignedPreKeyHistoryLimit(DEFAULT_KEY_HISTORY_LIMIT),
     ONE_TIME_PREKEY_TARGET,
   );
-  if (record.oneTimePreKeys.length >= minAvailable) {
-    return { identity: toIdentity(record), replenished: false };
-  }
-  const missing = ONE_TIME_PREKEY_TARGET - record.oneTimePreKeys.length;
-  const additions = await createOneTimePreKeys(record.nextOneTimePreKeyID, missing);
-  const nextRecord: PersistedIdentityRecord = {
-    ...record,
-    oneTimePreKeys: [...record.oneTimePreKeys, ...additions],
-    nextOneTimePreKeyID: record.nextOneTimePreKeyID + additions.length,
-    updatedAt: new Date().toISOString(),
-  };
-  await writeIdentityRecord(nextRecord);
-  return { identity: toIdentity(nextRecord), replenished: true };
+  // ensureIdentityRecord tops up oneTimePreKeys to ONE_TIME_PREKEY_TARGET
+  // whenever they fall below target. Report replenished=true when the previous
+  // pool had dropped below minAvailable (or didn't exist yet) and new keys were
+  // actually added, so callers know to re-publish the updated bundle.
+  const replenished = (!before || previousCount < minAvailable)
+    && record.oneTimePreKeys.length > previousCount;
+  return { identity: toIdentity(record), replenished };
 }
 
 export function findSignedPreKey(identity: Identity, keyID: number): PersistedSignedPreKey | null {

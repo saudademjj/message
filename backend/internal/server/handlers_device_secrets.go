@@ -13,6 +13,9 @@ import (
 const maxDeviceSecretBlobBytes = 1 << 20
 
 func (a *App) handleDeviceSecretBlob(w http.ResponseWriter, r *http.Request, auth AuthContext) {
+	if !a.requireApprovedDevice(w, auth) {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		a.handleGetDeviceSecretBlob(w, r, auth)
@@ -70,7 +73,7 @@ WHERE user_id = $1 AND device_id = $2
 
 func (a *App) handlePutDeviceSecretBlob(w http.ResponseWriter, r *http.Request, auth AuthContext) {
 	var req DeviceSecretBlob
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSONWithLimit(w, r, &req, maxDeviceSecretBlobBytes+(64<<10)); err != nil {
 		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json body"})
 		return
 	}

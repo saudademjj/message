@@ -12,11 +12,12 @@ export function requireCryptoSupport(): void {
 
 export function toBase64(input: ArrayBuffer | Uint8Array): string {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 export function fromBase64(input: string): ArrayBuffer {
@@ -181,7 +182,7 @@ export function canonicalCipherPayloadForSignature(payload: CipherPayload): stri
         };
       });
 
-  return stableJSONStringify({
+  const doc: Record<string, unknown> = {
     version,
     ciphertext: payload.ciphertext,
     messageIv: payload.messageIv,
@@ -191,7 +192,52 @@ export function canonicalCipherPayloadForSignature(payload: CipherPayload): stri
     contentType: payload.contentType ?? '',
     senderDeviceId: payload.senderDeviceId ?? '',
     encryptionScheme: payload.encryptionScheme ?? '',
-  });
+  };
+  const normalizedRoomID = normalizeCounter(payload.roomId);
+  if (normalizedRoomID > 0) {
+    doc.roomId = normalizedRoomID;
+  }
+  const normalizedSenderUserID = normalizeCounter(payload.senderUserId);
+  if (normalizedSenderUserID > 0) {
+    doc.senderUserId = normalizedSenderUserID;
+  }
+  return stableJSONStringify(doc);
+}
+
+/**
+ * Computes a 60-digit Signal-style Safety Number locally on the client from
+ * the local and peer identity public keys, avoiding trust in server-computed
+ * safety numbers.
+ */
+export async function computeSafetyNumber(
+  localUserID: number,
+  localIdentityKeyJwk: JsonWebKey,
+  targetUserID: number,
+  targetIdentityKeyJwk: JsonWebKey,
+): Promise<string> {
+  const leftID = Math.floor(localUserID);
+  const rightID = Math.floor(targetUserID);
+  const localCanonical = stableJSONStringify(localIdentityKeyJwk);
+  const targetCanonical = stableJSONStringify(targetIdentityKeyJwk);
+  const ordered = leftID <= rightID
+    ? `${leftID}|${rightID}|${localCanonical}${targetCanonical}`
+    : `${rightID}|${leftID}|${targetCanonical}${localCanonical}`;
+  const digestBuf = await crypto.subtle.digest('SHA-512', new TextEncoder().encode(ordered));
+  const digest = new Uint8Array(digestBuf);
+  const groups: string[] = [];
+  for (let i = 0; i < 12; i += 1) {
+    const offset = i * 5;
+    // Use BigInt so 40-bit unsigned arithmetic never overflows 32-bit JS shifts.
+    const value = (
+      (BigInt(digest[offset]) << 32n)
+      | (BigInt(digest[offset + 1]) << 24n)
+      | (BigInt(digest[offset + 2]) << 16n)
+      | (BigInt(digest[offset + 3]) << 8n)
+      | BigInt(digest[offset + 4])
+    ) % 100000n;
+    groups.push(value.toString().padStart(5, '0'));
+  }
+  return groups.join(' ');
 }
 
 export function canonicalSignedPreKeyPayload(publicKeyJwk: JsonWebKey): string {

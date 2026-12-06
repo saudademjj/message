@@ -22,10 +22,8 @@ export function LoginPage({
 }: LoginPageProps) {
   return (
     <main className={styles.shell}>
-      <div className={`${styles.orb} ${styles.orbA}`} />
-      <div className={`${styles.orb} ${styles.orbB}`} />
-      <section className={`${styles.card} panel-elevated`}>
-        <p className="kicker">Avant-Grade Encrypted Channel</p>
+      <section className={styles.card}>
+        <p className="kicker">End-to-End Encrypted Channel</p>
         <h1 className={styles.title}>
           E2EE
           <span>Conversation Engine</span>

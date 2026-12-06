@@ -8,12 +8,14 @@ import { useMessages } from '../../hooks/useMessages';
 import { useRooms } from '../../hooks/useRooms';
 import { useSendQueue } from '../../hooks/useSendQueue';
 import { useDevices } from '../../hooks/useDevices';
+import type { ActionDialogRequester } from '../../hooks/useActionDialog';
 import type { QuoteReplyPayload } from '../../components/ChatTimeline';
 import type { Peer } from '../../types';
 
 type UseChatRouteDataControllersArgs = {
   api: ApiClient;
   auth: AuthSession | null;
+  refreshSession: () => Promise<void>;
   routeMode: 'chat' | 'admin';
   roomIDFromRoute: number | null;
   navigate: NavigateFunction;
@@ -40,11 +42,14 @@ type UseChatRouteDataControllersArgs = {
   setReplyTarget: Dispatch<SetStateAction<QuoteReplyPayload | null>>;
   setDraft: Dispatch<SetStateAction<string>>;
   typingIdleTimerRef: MutableRefObject<number | null>;
+  requestConfirm: ActionDialogRequester['requestConfirm'];
+  requestPrompt: ActionDialogRequester['requestPrompt'];
 };
 
 export function useChatRouteDataControllers({
   api,
   auth,
+  refreshSession,
   routeMode,
   roomIDFromRoute,
   navigate,
@@ -71,6 +76,8 @@ export function useChatRouteDataControllers({
   setReplyTarget,
   setDraft,
   typingIdleTimerRef,
+  requestConfirm,
+  requestPrompt,
 }: UseChatRouteDataControllersArgs) {
   const roomsController = useRooms({
     api,
@@ -85,6 +92,8 @@ export function useChatRouteDataControllers({
     setInfo,
     closeSidebar,
     onAuthReset,
+    requestConfirm,
+    requestPrompt,
   });
 
   const resolveSignalBundle = useCallback(async (targetUserID: number) => {
@@ -140,6 +149,8 @@ export function useChatRouteDataControllers({
     setError,
     notificationPermission,
     onRoomSwitch: handleRoomSwitch,
+    requestConfirm,
+    requestPrompt,
   });
 
   const devicesController = useDevices({
@@ -149,6 +160,8 @@ export function useChatRouteDataControllers({
     sendJSON,
     reportError,
     setInfo,
+    bumpHandshakeTick,
+    refreshSession,
   });
 
   return {

@@ -6,28 +6,12 @@ import type { Room, RoomSummariesFrame, RoomSummaryUpdateFrame } from '../types'
 import {
   classifySessionProbeFailure,
   computeReconnectDelaySeconds,
+  isBrowserOnline,
+  toWSBaseURL,
 } from './WebSocketContext';
 import { useAuth } from './AuthContext';
 
 const WS_AUTH_PROBE_TIMEOUT_MS = 8000;
-
-function toWSBaseURL(httpBase: string): string {
-  const trimmed = httpBase.replace(/\/$/, '');
-  if (trimmed.startsWith('https://')) {
-    return `wss://${trimmed.slice('https://'.length)}`;
-  }
-  if (trimmed.startsWith('http://')) {
-    return `ws://${trimmed.slice('http://'.length)}`;
-  }
-  return trimmed;
-}
-
-function isBrowserOnline(): boolean {
-  if (typeof navigator === 'undefined') {
-    return true;
-  }
-  return navigator.onLine;
-}
 
 function applyLocalReadState(room: Room, authUserID: number): Room {
   const { localReadCursors, roomMembers, selectedRoomID } = useChatStore.getState();
@@ -57,6 +41,8 @@ type RoomSummaryProviderProps = {
 
 export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProviderProps) {
   const { auth, logout } = useAuth();
+  const authUserID = auth?.user.id ?? null;
+  const authDeviceID = auth?.device.deviceId ?? null;
   const wsBaseURL = useMemo(() => toWSBaseURL(apiBase), [apiBase]);
   const setRooms = useChatStore((state) => state.setRooms);
 
@@ -97,7 +83,7 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
   }, [api]);
 
   const scheduleReconnect = useCallback(() => {
-    if (!shouldReconnectRef.current || !auth || !isBrowserOnline()) {
+    if (!shouldReconnectRef.current || !authUserID || !authDeviceID || !isBrowserOnline()) {
       return;
     }
     clearReconnectTimer();
@@ -120,10 +106,10 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
         startSocketRef.current();
       })();
     }, delay * 1000);
-  }, [auth, clearReconnectTimer, logout, probeSessionBeforeReconnect]);
+  }, [authDeviceID, authUserID, clearReconnectTimer, logout, probeSessionBeforeReconnect]);
 
   const startSocket = useCallback(() => {
-    if (!auth) {
+    if (!authUserID || !authDeviceID) {
       return;
     }
     clearReconnectTimer();
@@ -146,12 +132,12 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
         const frame = JSON.parse(String(event.data)) as RoomSummariesFrame | RoomSummaryUpdateFrame;
         if (frame.type === 'room_summaries' && Array.isArray(frame.rooms)) {
           setRooms(replaceRoomSummaries(
-            frame.rooms.map((room) => applyLocalReadState(room, auth.user.id)),
+            frame.rooms.map((room) => applyLocalReadState(room, authUserID)),
           ));
           return;
         }
         if (frame.type === 'room_summary_update' && frame.room) {
-          setRooms((previous) => mergeRoomSummary(previous, applyLocalReadState(frame.room, auth.user.id)));
+          setRooms((previous) => mergeRoomSummary(previous, applyLocalReadState(frame.room, authUserID)));
         }
       } catch {
         // Ignore malformed frames.
@@ -166,7 +152,7 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
       if (!isCurrentSocket) {
         return;
       }
-      if (event.code === 4001 || event.code === 4004) {
+      if (event.code === 4001 || event.code === 4004 || event.code === 1008) {
         shouldReconnectRef.current = false;
         logout();
         return;
@@ -175,7 +161,7 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
         scheduleReconnectRef.current();
       }
     };
-  }, [auth, clearReconnectTimer, logout, safeCloseCurrentSocket, setRooms, wsBaseURL]);
+  }, [authDeviceID, authUserID, clearReconnectTimer, logout, safeCloseCurrentSocket, setRooms, wsBaseURL]);
 
   useEffect(() => {
     startSocketRef.current = startSocket;
@@ -186,7 +172,7 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
   }, [scheduleReconnect]);
 
   useEffect(() => {
-    if (!auth) {
+    if (!authUserID || !authDeviceID) {
       shouldReconnectRef.current = false;
       reconnectAttemptsRef.current = 0;
       clearReconnectTimer();
@@ -201,11 +187,11 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
       clearReconnectTimer();
       safeCloseCurrentSocket('auth-changed');
     };
-  }, [auth, clearReconnectTimer, safeCloseCurrentSocket, startSocket]);
+  }, [authDeviceID, authUserID, clearReconnectTimer, safeCloseCurrentSocket, startSocket]);
 
   useEffect(() => {
     const onOnline = () => {
-      if (!shouldReconnectRef.current || !auth || wsRef.current) {
+      if (!shouldReconnectRef.current || !authUserID || !authDeviceID || wsRef.current) {
         return;
       }
       clearReconnectTimer();
@@ -215,7 +201,7 @@ export function RoomSummaryProvider({ api, apiBase, children }: RoomSummaryProvi
     return () => {
       window.removeEventListener('online', onOnline);
     };
-  }, [auth, clearReconnectTimer]);
+  }, [authDeviceID, authUserID, clearReconnectTimer]);
 
   useEffect(() => () => {
     shouldReconnectRef.current = false;

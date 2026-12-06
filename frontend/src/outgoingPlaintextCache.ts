@@ -2,10 +2,12 @@
 //
 // Outgoing message plaintext is cached so that the sender can keep reading
 // their own messages locally. Persisted records MUST never contain cleartext:
-// values are encrypted at rest with a per-user AES-GCM key (mirroring the
-// pattern in `secureMessageStore.ts`) and bound to their record identity via
-// AAD (`userID:roomID:signature`). The in-memory cache may hold plaintext since
-// it is not "at rest".
+// values are encrypted at rest with a per-user non-extractable AES-GCM key
+// (mirroring the pattern in `secureMessageStore.ts`) and bound to their record
+// identity via AAD (`userID:roomID:signature`). The in-memory cache may hold
+// plaintext since it is not "at rest".
+
+import { fromBase64, isCryptoKey, isObject, toBase64 } from './crypto/utils';
 
 type OutgoingPlaintextRecord = {
   id: string;
@@ -56,6 +58,12 @@ function buildCacheKey(userID: number, roomID: number, signature: string): strin
   return `${userID}:${roomID}:${signature}`;
 }
 
+export function clearOutgoingPlaintextMemoryCache(): void {
+  outgoingPlaintextCache.clear();
+  userKeyCache.clear();
+  pendingUserKeyLoads.clear();
+}
+
 function hasSecureStoreSupport(): boolean {
   return Boolean(
     typeof window !== 'undefined'
@@ -64,32 +72,6 @@ function hasSecureStoreSupport(): boolean {
     && crypto.subtle
     && typeof window.indexedDB !== 'undefined',
   );
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function isCryptoKey(value: unknown): value is CryptoKey {
-  return typeof CryptoKey !== 'undefined' && value instanceof CryptoKey;
-}
-
-function toBase64(input: ArrayBuffer | Uint8Array): string {
-  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function fromBase64(input: string): ArrayBuffer {
-  const binary = atob(input);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
 
 function buildOutgoingAAD(userID: number, roomID: number, signature: string): ArrayBuffer {
@@ -187,7 +169,7 @@ async function importCacheKeyFromRawB64(rawB64: string): Promise<CryptoKey | nul
       'raw',
       fromBase64(rawB64),
       { name: 'AES-GCM', length: 256 },
-      true,
+      false,
       ['encrypt', 'decrypt'],
     );
   } catch {
@@ -228,7 +210,7 @@ async function readUserKeyFromDB(db: IDBDatabase, userID: number): Promise<Crypt
   });
 }
 
-async function writeUserKeyToDB(db: IDBDatabase, userID: number, key: CryptoKey): Promise<void> {
+async function writeUserKeyToDB(db: IDBDatabase, userID: number, key: CryptoKey): Promise<CryptoKey> {
   const putValue = (value: CacheKeyRecord) => new Promise<void>((resolve, reject) => {
     const tx = db.transaction(KEY_STORE, 'readwrite');
     tx.oncomplete = () => resolve();
@@ -238,16 +220,25 @@ async function writeUserKeyToDB(db: IDBDatabase, userID: number, key: CryptoKey)
   try {
     try {
       await putValue({ userID, key, createdAt: new Date().toISOString() });
-      return;
+      return key;
     } catch {
-      const keyRawB64 = await exportCacheKeyToRawB64(key);
+      const fallbackKey = key.extractable
+        ? key
+        : await crypto.subtle.generateKey(
+            { name: 'AES-GCM', length: 256 },
+            true,
+            ['encrypt', 'decrypt'],
+          );
+      const keyRawB64 = await exportCacheKeyToRawB64(fallbackKey);
       if (!keyRawB64) {
-        return;
+        return key;
       }
       await putValue({ userID, keyRawB64, createdAt: new Date().toISOString() });
+      return fallbackKey;
     }
   } catch {
     // IDB write failed — caching simply degrades for this session.
+    return key;
   }
 }
 
@@ -281,15 +272,15 @@ async function getUserCacheKey(userID: number, createIfMissing: boolean): Promis
       }
       const generated = await crypto.subtle.generateKey(
         { name: 'AES-GCM', length: 256 },
-        true,
+        false,
         ['encrypt', 'decrypt'],
       );
       if (!isCryptoKey(generated)) {
         return null;
       }
-      await writeUserKeyToDB(db, userID, generated);
-      userKeyCache.set(userID, generated);
-      return generated;
+      const persistedKey = await writeUserKeyToDB(db, userID, generated);
+      userKeyCache.set(userID, persistedKey);
+      return persistedKey;
     } finally {
       db.close();
     }

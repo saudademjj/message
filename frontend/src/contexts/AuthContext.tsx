@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { isApiAbortError, type ApiClient } from '../api';
+import { syncPersistentDeviceID } from '../app/deviceFingerprint';
 import type { User } from '../types';
 
 export type AuthSession = {
@@ -18,6 +19,7 @@ export type AuthSession = {
     deviceName: string;
     sessionVersion: number;
     lastSeenAt: string;
+    trustStatus?: 'approved' | 'pending';
   };
 };
 
@@ -35,12 +37,18 @@ export function isAuthSession(value: unknown): value is AuthSession {
     && typeof candidate.device.deviceId === 'string'
     && typeof candidate.device.deviceName === 'string'
     && typeof candidate.device.sessionVersion === 'number'
-    && typeof candidate.device.lastSeenAt === 'string',
+    && typeof candidate.device.lastSeenAt === 'string'
+    && (
+      candidate.device.trustStatus === undefined
+      || candidate.device.trustStatus === 'approved'
+      || candidate.device.trustStatus === 'pending'
+    ),
   );
 }
 
 type AuthContextValue = {
   auth: AuthSession | null;
+  authInitialized: boolean;
   login: (username: string, password: string) => Promise<AuthSession>;
   logout: () => void;
   refreshSession: () => Promise<void>;
@@ -56,6 +64,7 @@ type AuthProviderProps = {
 
 export function AuthProvider({ api, children }: AuthProviderProps) {
   const [auth, setAuth] = useState<AuthSession | null>(null);
+  const [authInitialized, setAuthInitialized] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,7 +72,13 @@ export function AuthProvider({ api, children }: AuthProviderProps) {
     api.session({ signal: controller.signal })
       .then((session) => {
         if (!cancelled) {
-          setAuth(isAuthSession(session) ? session : null);
+          if (isAuthSession(session)) {
+            syncPersistentDeviceID(session.device.deviceId);
+            setAuth(session);
+          } else {
+            setAuth(null);
+          }
+          setAuthInitialized(true);
         }
       })
       .catch((reason: unknown) => {
@@ -71,6 +86,7 @@ export function AuthProvider({ api, children }: AuthProviderProps) {
           return;
         }
         setAuth(null);
+        setAuthInitialized(true);
       });
     return () => {
       cancelled = true;
@@ -83,7 +99,9 @@ export function AuthProvider({ api, children }: AuthProviderProps) {
     if (!isAuthSession(session)) {
       throw new Error('登录响应格式异常');
     }
+    syncPersistentDeviceID(session.device.deviceId);
     setAuth(session);
+    setAuthInitialized(true);
     return session;
   }, [api]);
 
@@ -92,12 +110,14 @@ export function AuthProvider({ api, children }: AuthProviderProps) {
       // Ignore network/logout race failures.
     });
     setAuth(null);
+    setAuthInitialized(true);
   }, [api]);
 
   const refreshSession = useCallback(async (): Promise<void> => {
     try {
       const session = await api.session();
       setAuth(isAuthSession(session) ? session : null);
+      setAuthInitialized(true);
     } catch (reason: unknown) {
       if (isApiAbortError(reason)) {
         return;
@@ -112,11 +132,12 @@ export function AuthProvider({ api, children }: AuthProviderProps) {
 
   const value = useMemo<AuthContextValue>(() => ({
     auth,
+    authInitialized,
     login,
     logout,
     refreshSession,
     updateAuthUser,
-  }), [auth, login, logout, refreshSession, updateAuthUser]);
+  }), [auth, authInitialized, login, logout, refreshSession, updateAuthUser]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

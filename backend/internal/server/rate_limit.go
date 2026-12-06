@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -10,7 +11,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const defaultRateLimitEntryTTL = 30 * time.Minute
+const (
+	defaultRateLimitEntryTTL   = 30 * time.Minute
+	defaultRateLimitMaxEntries = 10000
+)
 
 type limiterEntry struct {
 	limiter  *rate.Limiter
@@ -23,6 +27,7 @@ type keyedRateLimiter struct {
 	limit           rate.Limit
 	burst           int
 	entryTTL        time.Duration
+	maxEntries      int
 	cleanupInterval time.Duration
 	lastCleanup     time.Time
 	now             func() time.Time
@@ -47,6 +52,7 @@ func newKeyedRateLimiter(limit rate.Limit, burst int, entryTTL time.Duration) *k
 		limit:           limit,
 		burst:           burst,
 		entryTTL:        entryTTL,
+		maxEntries:      defaultRateLimitMaxEntries,
 		cleanupInterval: cleanupInterval,
 		now:             time.Now,
 	}
@@ -83,6 +89,13 @@ func (l *keyedRateLimiter) allowAt(key string, now time.Time) bool {
 
 	entry, found := l.entries[normalized]
 	if !found {
+		if l.maxEntries > 0 && len(l.entries) >= l.maxEntries {
+			l.cleanupLocked(now)
+			l.lastCleanup = now
+			if len(l.entries) >= l.maxEntries {
+				l.evictOldestLocked(len(l.entries) - l.maxEntries + 1)
+			}
+		}
 		entry = &limiterEntry{limiter: rate.NewLimiter(l.limit, l.burst)}
 		l.entries[normalized] = entry
 	}
@@ -102,11 +115,34 @@ func (l *keyedRateLimiter) cleanupLocked(now time.Time) {
 	}
 }
 
+func (l *keyedRateLimiter) evictOldestLocked(count int) {
+	if count <= 0 || len(l.entries) == 0 {
+		return
+	}
+	type keyAge struct {
+		key      string
+		lastSeen time.Time
+	}
+	items := make([]keyAge, 0, len(l.entries))
+	for key, entry := range l.entries {
+		items = append(items, keyAge{key: key, lastSeen: entry.lastSeen})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].lastSeen.Before(items[j].lastSeen)
+	})
+	if count > len(items) {
+		count = len(items)
+	}
+	for i := 0; i < count; i++ {
+		delete(l.entries, items[i].key)
+	}
+}
+
 func clientKeyFromRequest(r *http.Request, trustProxyHeaders bool) string {
 	if trustProxyHeaders {
-		if ip := normalizeClientIPCandidate(r.Header.Get("CF-Connecting-IP")); ip != "" {
-			return ip
-		}
+		// Prefer standard reverse-proxy headers set by Nginx/Caddy over
+		// CDN-specific headers (such as CF-Connecting-IP) which an attacker can
+		// spoof whenever the server is not behind Cloudflare.
 		if ip := extractForwardedFor(r.Header.Get("X-Forwarded-For")); ip != "" {
 			return ip
 		}
@@ -148,7 +184,7 @@ func normalizeClientIPCandidate(raw string) string {
 		return ip.String()
 	}
 
-	return candidate
+	return ""
 }
 
 func respondRateLimited(w http.ResponseWriter, message string) {

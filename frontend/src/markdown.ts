@@ -45,17 +45,20 @@ renderer.code = ({ text, lang }: Tokens.Code): string => {
 };
 
 renderer.link = ({ href, title, tokens }: Tokens.Link): string => {
-  const text = tokens.map((token) => token.raw).join('');
+  const text = escapeHTMLAttr(tokens.map((token) => token.raw).join(''));
   const safeHref = escapeHTMLAttr(href);
   const safeTitle = title ? ` title="${escapeHTMLAttr(title)}"` : '';
   return `<a href="${safeHref}"${safeTitle} target="_blank" rel="noopener noreferrer nofollow">${text}</a>`;
 };
 
+// Do not render third-party <img> tags automatically: in an E2EE chat app,
+// auto-loading arbitrary external image URLs leaks recipient IP, User-Agent,
+// and exact read time to the sender. Render as an explicit clickable link.
 renderer.image = ({ href, title, text }: Tokens.Image): string => {
+  const label = text.trim() ? `[图片: ${text.trim()}]` : '[外部图片链接]';
   const safeHref = escapeHTMLAttr(href);
-  const safeAlt = escapeHTMLAttr(text);
   const safeTitle = title ? ` title="${escapeHTMLAttr(title)}"` : '';
-  return `<img src="${safeHref}" alt="${safeAlt}" loading="lazy"${safeTitle} />`;
+  return `<a href="${safeHref}"${safeTitle} target="_blank" rel="noopener noreferrer nofollow">${escapeHTMLAttr(label)}</a>`;
 };
 
 marked.use({ renderer });
@@ -73,6 +76,27 @@ function cacheMarkdown(key: string, html: string): void {
   }
 }
 
+export function clearMarkdownCache(): void {
+  markdownCache.clear();
+}
+
+// Highlight query matches only inside plain text nodes, skipping HTML tags and
+// HTML character entities (e.g. &amp;, &lt;, &#39;) so highlighting never
+// corrupts markup or entities.
+function highlightSafeHTML(html: string, query: string): string {
+  const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const queryRegex = new RegExp(`(${escapedQuery})`, 'gi');
+  const tokenRegex = /(<[^>]*>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)/g;
+  const parts = html.split(tokenRegex);
+  for (let index = 0; index < parts.length; index += 1) {
+    // Even indices are plain text between tags/entities; odd indices are tags or entities.
+    if (index % 2 === 0 && parts[index]) {
+      parts[index] = parts[index].replace(queryRegex, '<mark class="search-highlight">$1</mark>');
+    }
+  }
+  return parts.join('');
+}
+
 export function renderMarkdownSafe(text: string, highlightQuery?: string): string {
   const query = highlightQuery?.trim() ?? '';
   const cacheKey = query ? `${text}::highlight::${query}` : text;
@@ -85,17 +109,12 @@ export function renderMarkdownSafe(text: string, highlightQuery?: string): strin
   let sanitized = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     ALLOW_UNKNOWN_PROTOCOLS: false,
-    FORBID_TAGS: ['style', 'script', 'iframe', 'object'],
+    FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'img'],
     FORBID_ATTR: ['style', 'onerror', 'onclick', 'onload'],
   });
 
   if (query) {
-    const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`(${escapedQuery})`, 'gi');
-    // Using a simple regex replace, being careful not to replace text inside HTML tags
-    sanitized = sanitized.replace(/(>)([^<]*)(<)/g, (_match, p1, p2, p3) => {
-      return p1 + p2.replace(regex, '<mark class="search-highlight">$1</mark>') + p3;
-    });
+    sanitized = highlightSafeHTML(sanitized, query);
   }
 
   cacheMarkdown(cacheKey, sanitized);

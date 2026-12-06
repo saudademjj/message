@@ -73,33 +73,78 @@ func splitRecipientAddress(address string) (int64, string, error) {
 }
 
 func validateCipherPayloadRecipientsForRoom(ctx context.Context, db *sql.DB, roomID int64, payload CipherPayload) error {
+	if len(payload.WrappedKeys) == 0 {
+		return errors.New("wrapped keys are required")
+	}
+	type recipientPair struct {
+		address  string
+		userID   int64
+		deviceID string
+	}
+	pairs := make([]recipientPair, 0, len(payload.WrappedKeys))
+	placeholders := make([]string, 0, len(payload.WrappedKeys))
+	args := make([]any, 0, 1+len(payload.WrappedKeys)*2)
+	args = append(args, roomID)
 	for address := range payload.WrappedKeys {
 		recipientUserID, recipientDeviceID, err := splitRecipientAddress(address)
 		if err != nil {
 			return err
 		}
-		var found int
-		if err := db.QueryRowContext(ctx, `
-SELECT 1
+		pairs = append(pairs, recipientPair{address: address, userID: recipientUserID, deviceID: recipientDeviceID})
+		uParam := len(args) + 1
+		dParam := len(args) + 2
+		placeholders = append(placeholders, fmt.Sprintf("($%d::BIGINT, $%d::TEXT)", uParam, dParam))
+		args = append(args, recipientUserID, recipientDeviceID)
+	}
+
+	query := fmt.Sprintf(`
+SELECT rm.user_id, d.device_id
 FROM room_members rm
 JOIN user_devices d
   ON d.user_id = rm.user_id
- AND d.device_id = $3
  AND d.revoked_at IS NULL
 WHERE rm.room_id = $1
-  AND rm.user_id = $2
-`, roomID, recipientUserID, recipientDeviceID).Scan(&found); err != nil {
-			return fmt.Errorf("recipient %s is not an active room member device: %w", address, err)
+  AND (rm.user_id, d.device_id) IN (%s)
+`, strings.Join(placeholders, ", "))
+
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("validate recipients for room %d: %w", roomID, err)
+	}
+	defer rows.Close()
+
+	valid := make(map[string]struct{}, len(pairs))
+	for rows.Next() {
+		var uID int64
+		var dID string
+		if err := rows.Scan(&uID, &dID); err != nil {
+			return err
+		}
+		valid[fmt.Sprintf("%d:%s", uID, dID)] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, pair := range pairs {
+		canonical := fmt.Sprintf("%d:%s", pair.userID, pair.deviceID)
+		if _, ok := valid[canonical]; !ok {
+			return fmt.Errorf("recipient %s is not an active room member device", pair.address)
 		}
 	}
 	return nil
 }
 
 func insertDeviceEnvelopes(ctx context.Context, tx *sql.Tx, messageID, roomID int64, payload CipherPayload) error {
+	if len(payload.WrappedKeys) == 0 {
+		return nil
+	}
 	senderDeviceID := normalizeDeviceID(payload.SenderDeviceID)
 	if senderDeviceID == "" {
 		senderDeviceID = "unknown"
 	}
+	placeholders := make([]string, 0, len(payload.WrappedKeys))
+	args := make([]any, 0, 3+len(payload.WrappedKeys)*3)
+	args = append(args, messageID, roomID, senderDeviceID)
 	for address, wrappedKey := range payload.WrappedKeys {
 		recipientUserID, recipientDeviceID, err := splitRecipientAddress(address)
 		if err != nil {
@@ -109,7 +154,13 @@ func insertDeviceEnvelopes(ctx context.Context, tx *sql.Tx, messageID, roomID in
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
+		uParam := len(args) + 1
+		dParam := len(args) + 2
+		wParam := len(args) + 3
+		placeholders = append(placeholders, fmt.Sprintf("($1, $2, $%d, $%d, $%d::jsonb, $3, NOW())", uParam, dParam, wParam))
+		args = append(args, recipientUserID, recipientDeviceID, wrappedJSON)
+	}
+	query := fmt.Sprintf(`
 INSERT INTO chat_mailbox.device_envelopes(
     message_id,
     room_id,
@@ -119,15 +170,13 @@ INSERT INTO chat_mailbox.device_envelopes(
     sender_device_id,
     created_at
 )
-VALUES ($1, $2, $3, $4, $5::jsonb, $6, NOW())
+VALUES %s
 ON CONFLICT (message_id, recipient_user_id, recipient_device_id) DO UPDATE
 SET wrapped_key = EXCLUDED.wrapped_key,
     sender_device_id = EXCLUDED.sender_device_id
-`, messageID, roomID, recipientUserID, recipientDeviceID, wrappedJSON, senderDeviceID); err != nil {
-			return err
-		}
-	}
-	return nil
+`, strings.Join(placeholders, ", "))
+	_, err := tx.ExecContext(ctx, query, args...)
+	return err
 }
 
 func payloadForRecipient(payload CipherPayload, recipientUserID int64, recipientDeviceID string, envelopeRaw []byte) CipherPayload {
@@ -248,8 +297,8 @@ func (a *App) updateMessagePayload(ctx context.Context, messageID, roomID, sende
 	var editedAt time.Time
 	err = tx.QueryRowContext(ctx,
 		`UPDATE messages
-			 SET payload = $1::jsonb, edited_at = NOW(), revoked_at = NULL
-			 WHERE id = $2 AND room_id = $3 AND sender_id = $4
+			 SET payload = $1::jsonb, edited_at = NOW()
+			 WHERE id = $2 AND room_id = $3 AND sender_id = $4 AND revoked_at IS NULL
 			 RETURNING edited_at`,
 		payloadJSON, messageID, roomID, senderID,
 	).Scan(&editedAt)
@@ -275,17 +324,29 @@ func markEnvelopeDelivered(ctx context.Context, db *sql.DB, userID int64, device
 	if len(messageIDs) == 0 || normalizeDeviceID(deviceID) == "" {
 		return
 	}
+	placeholders := make([]string, 0, len(messageIDs))
+	args := make([]any, 0, 2+len(messageIDs))
+	args = append(args, userID, deviceID)
 	for _, messageID := range messageIDs {
 		if messageID <= 0 {
 			continue
 		}
-		_, _ = db.ExecContext(ctx, `
+		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
+		args = append(args, messageID)
+	}
+	if len(placeholders) == 0 {
+		return
+	}
+	query := fmt.Sprintf(`
 UPDATE chat_mailbox.device_envelopes
 SET delivered_at = COALESCE(delivered_at, NOW())
 WHERE recipient_user_id = $1
   AND recipient_device_id = $2
-  AND message_id = $3
-`, userID, deviceID, messageID)
+  AND delivered_at IS NULL
+  AND message_id IN (%s)
+`, strings.Join(placeholders, ", "))
+	if _, err := db.ExecContext(ctx, query, args...); err != nil {
+		logger.Warn("mark_envelope_delivered_failed", "user_id", userID, "device_id", deviceID, "error", err)
 	}
 }
 
@@ -330,40 +391,60 @@ LIMIT 200
 			return nil, err
 		}
 		defer rows.Close()
+		missing := make([]int64, 0, 32)
 		for rows.Next() {
 			var messageID int64
 			if err := rows.Scan(&messageID); err != nil {
 				return nil, err
 			}
-			ids = append(ids, messageID)
+			missing = append(missing, messageID)
 		}
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+		return missing, nil
 	}
-	missing := make([]int64, 0, len(ids))
+
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, 3+len(ids))
+	args = append(args, roomID, userID, deviceID)
 	for _, messageID := range ids {
-		var found int
-		err := a.db.QueryRowContext(ctx, `
-SELECT 1
+		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
+		args = append(args, messageID)
+	}
+	query := fmt.Sprintf(`
+SELECT m.id
 FROM messages m
 JOIN room_members rm ON rm.room_id = m.room_id AND rm.user_id = $2
 LEFT JOIN chat_mailbox.device_envelopes e
   ON e.message_id = m.id
  AND e.recipient_user_id = $2
  AND e.recipient_device_id = $3
-WHERE m.id = $1
-  AND m.room_id = $4
-  AND (m.sender_id = $2 OR $5::BOOLEAN)
+WHERE m.room_id = $1
+  AND m.id IN (%s)
   AND e.message_id IS NULL
-`, messageID, userID, deviceID, roomID, len(messageIDs) > 0).Scan(&found)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
+`, strings.Join(placeholders, ", "))
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	missingSet := make(map[int64]struct{}, len(ids))
+	for rows.Next() {
+		var messageID int64
+		if err := rows.Scan(&messageID); err != nil {
 			return nil, err
 		}
-		missing = append(missing, messageID)
+		missingSet[messageID] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	missing := make([]int64, 0, len(missingSet))
+	for _, messageID := range ids {
+		if _, ok := missingSet[messageID]; ok {
+			missing = append(missing, messageID)
+		}
 	}
 	return missing, nil
 }

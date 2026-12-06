@@ -13,6 +13,7 @@ type UseChatRouteEffectsArgs = {
   adminModalCardRef: RefObject<HTMLElement | null>;
   deviceModalCardRef: RefObject<HTMLElement | null>;
   profileModalCardRef: RefObject<HTMLElement | null>;
+  actionDialogCardRef: RefObject<HTMLElement | null>;
   sidebarOpen: boolean;
   isMobileInputMode: boolean;
   peerPanelOpen: boolean;
@@ -20,6 +21,7 @@ type UseChatRouteEffectsArgs = {
   adminModalOpen: boolean;
   deviceModalOpen: boolean;
   profileModalOpen: boolean;
+  actionDialogOpen: boolean;
   themeMode: 'light' | 'dark';
   error: string;
   info: string;
@@ -34,6 +36,7 @@ type UseChatRouteEffectsArgs = {
   clearWsError: () => void;
   setNotificationPermission: Dispatch<SetStateAction<NotificationPermission>>;
   auth: AuthSession | null;
+  authInitialized: boolean;
   routeMode: 'chat' | 'admin';
   navigate: NavigateFunction;
   chatPathForRoom: (roomID: number | null) => string;
@@ -45,6 +48,7 @@ type UseChatRouteEffectsArgs = {
   setPeerPanelOpen: Dispatch<SetStateAction<boolean>>;
   closeDeviceModal: () => void;
   closeProfileModal: () => void;
+  closeActionDialog: () => void;
   closeSidebar: () => void;
   setIsMobileInputMode: Dispatch<SetStateAction<boolean>>;
   setSidebarOpen: Dispatch<SetStateAction<boolean>>;
@@ -60,6 +64,7 @@ export function useChatRouteEffects({
   adminModalCardRef,
   deviceModalCardRef,
   profileModalCardRef,
+  actionDialogCardRef,
   sidebarOpen,
   isMobileInputMode,
   peerPanelOpen,
@@ -67,6 +72,7 @@ export function useChatRouteEffects({
   adminModalOpen,
   deviceModalOpen,
   profileModalOpen,
+  actionDialogOpen,
   themeMode,
   error,
   info,
@@ -81,6 +87,7 @@ export function useChatRouteEffects({
   clearWsError,
   setNotificationPermission,
   auth,
+  authInitialized,
   routeMode,
   navigate,
   chatPathForRoom,
@@ -92,6 +99,7 @@ export function useChatRouteEffects({
   setPeerPanelOpen,
   closeDeviceModal,
   closeProfileModal,
+  closeActionDialog,
   closeSidebar,
   setIsMobileInputMode,
   setSidebarOpen,
@@ -111,22 +119,27 @@ export function useChatRouteEffects({
 
   useFocusTrap({
     containerRef: roomModalCardRef,
-    active: roomModalOpen,
+    active: roomModalOpen && !actionDialogOpen,
   });
 
   useFocusTrap({
     containerRef: adminModalCardRef,
-    active: adminModalOpen,
+    active: adminModalOpen && !actionDialogOpen,
   });
 
   useFocusTrap({
     containerRef: deviceModalCardRef,
-    active: deviceModalOpen,
+    active: deviceModalOpen && !actionDialogOpen,
   });
 
   useFocusTrap({
     containerRef: profileModalCardRef,
-    active: profileModalOpen,
+    active: profileModalOpen && !actionDialogOpen,
+  });
+
+  useFocusTrap({
+    containerRef: actionDialogCardRef,
+    active: actionDialogOpen,
   });
 
   useEffect(() => {
@@ -194,6 +207,10 @@ export function useChatRouteEffects({
       if (event.key !== 'Escape') {
         return;
       }
+      if (actionDialogOpen) {
+        closeActionDialog();
+        return;
+      }
       if (profileModalOpen) {
         closeProfileModal();
         return;
@@ -223,8 +240,10 @@ export function useChatRouteEffects({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [
+    actionDialogOpen,
     adminModalOpen,
     chatPathForRoom,
+    closeActionDialog,
     closeDeviceModal,
     closeProfileModal,
     closeSidebar,
@@ -359,7 +378,7 @@ export function useChatRouteEffects({
   }, [sidebarOpen]);
 
   useEffect(() => {
-    if (!roomModalOpen && !adminModalOpen && !profileModalOpen) {
+    if (!roomModalOpen && !adminModalOpen && !profileModalOpen && !actionDialogOpen) {
       return;
     }
     const previousOverflow = document.body.style.overflow;
@@ -367,13 +386,13 @@ export function useChatRouteEffects({
     return () => {
       document.body.style.overflow = previousOverflow;
     };
-  }, [adminModalOpen, profileModalOpen, roomModalOpen]);
+  }, [actionDialogOpen, adminModalOpen, profileModalOpen, roomModalOpen]);
 
   useEffect(() => {
-    if (!auth) {
+    if (authInitialized && !auth) {
       navigate('/login', { replace: true });
     }
-  }, [auth, navigate]);
+  }, [auth, authInitialized, navigate]);
 
   useEffect(() => {
     if (!auth) {
